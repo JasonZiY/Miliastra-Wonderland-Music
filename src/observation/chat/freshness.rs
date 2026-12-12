@@ -110,7 +110,7 @@ pub(crate) struct SequenceFreshness {
     initialized: bool,
     /// 上一次观测到聊天不可见；下一帧作不连续处理（保守）。
     pending_discontinuity: bool,
-    /// 冷基线因“首屏没有聊天界面”被消费：之后第一帧内容按新命令处理。
+    /// 聊天框曾不在画面上：重开后的第一帧内容由 `decide_reopened_screen` 判新旧。
     cold_absent: bool,
     prev: Vec<Snapshot>,
 }
@@ -119,12 +119,13 @@ pub(crate) struct SequenceFreshness {
 ///
 /// 两者对"下一帧怎么判新"的要求相反，不能合并处理：
 /// 短暂过渡时旧气泡仍在屏上，靠对齐判追加最准；
-/// 长时间消失后旧气泡早已不在，只能把重开第一帧整体当新基线。
+/// 长时间消失后旧气泡可能还在、也可能已全部滚走，重开第一帧要先找重叠再判新。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewAbsence {
     /// 短暂过渡（面板切换、搜索展开）：`prev` 仍可能有效，保留交叠对齐。
     Transient,
-    /// 聊天区真的消失过（闲置超时收起）：`prev` 已失效，重开首帧按新基线处理。
+    /// 聊天区真的消失过（闲置超时收起、切界面、加载）：`prev` 只用来认出重开后
+    /// 仍在屏上的旧气泡，认不出时整屏按新消息处理。
     Long,
 }
 
@@ -142,15 +143,15 @@ impl SequenceFreshness {
     /// 已有 `prev`（此前见过聊天）时默认不改动，保留交叠对齐能力——这适用于
     /// 面板过渡、搜索框展开等短暂过渡：旧气泡仍在屏幕上，对齐能正确判出追加区。
     ///
-    /// 但"聊天区真的消失过一段时间"（闲置超时收起）必须清空基准：旧 `prev`
-    /// 与重开后的画面毫无共同气泡，对齐必然全部失败、整帧判旧，好友私聊的
-    /// 第一条命令就是这样被吞掉的。这类调用方传 `ViewAbsence::Long`。
+    /// "聊天区真的消失过"（闲置超时收起、切界面、加载）传 `ViewAbsence::Long`：
+    /// 常规对齐失败会整帧判旧，好友私聊的第一条命令就是这样被吞掉的，所以重开首帧
+    /// 走 `decide_reopened_screen`。`prev` 必须保留：清空它就分不出哪些气泡消失前
+    /// 已经看过，屏上的旧命令会被整批重新执行。
     pub(crate) fn mark_view_absent(&mut self, absence: ViewAbsence) {
         match absence {
             ViewAbsence::Long => {
                 self.initialized = true;
                 self.cold_absent = true;
-                self.prev.clear();
             }
             ViewAbsence::Transient => {
                 if !self.initialized {
@@ -171,8 +172,8 @@ impl SequenceFreshness {
             scroll_delta: None,
         };
 
-        // 0) 首屏没有聊天界面（冷基线已被消费）：之后第一帧内容一律按新命令处理，
-        //    粉色与蓝色同一规则；过期的基线事件不得作用于这一帧。
+        // 0) 聊天框刚重新出现：与消失前的最后一屏比对，只交付其后追加的大厅消息；
+        //    过期的基线事件不得作用于这一帧。
         //
         //    但可信性判定必须最先执行：不可信帧不构成“内容真的出现了”的证据，
         //    不得推进冷基线（也不得清 cold_absent / pending_discontinuity），
@@ -184,18 +185,17 @@ impl SequenceFreshness {
             }
             self.cold_absent = false;
             self.phase = ViewPhase::Streaming;
+            let freshness = decide_reopened_screen(&self.prev, frame.bubbles);
             self.prev = frame.bubbles.iter().map(Snapshot::of).collect();
             self.initialized = true;
             // “可信后首次确认”才清不连续标记，与下面的常规分支保持一致。
             self.pending_discontinuity = false;
-            let mut decision = FrameDecision {
-                freshness: vec![Freshness::Seen; len],
+            return FrameDecision {
+                freshness,
                 matched: vec![None; len],
                 phase: ViewPhase::Streaming,
                 scroll_delta: None,
             };
-            mark_bottom_most_command_new(frame.bubbles, &mut decision.freshness);
-            return decision;
         }
 
         // 1) 基线事件：本帧按种类处理，并重建对齐基准。
@@ -283,6 +283,59 @@ impl SequenceFreshness {
     }
 }
 
+/// 聊天框重新出现后的第一屏：哪些是新消息。
+///
+/// - 与消失前的最后一屏有重叠：重叠及其上方的大厅消息都看过，只有下方追加的算新；
+/// - 有旧画面但毫无重叠：旧消息已全部滚走，整屏都是新的；
+/// - 从没见过这个聊天（进程刚启动）：无从比对，只认把聊天框顶出来的最后一条大厅消息，
+///   否则重启前执行过的命令会整批重跑。
+///
+/// 只约束大厅（blue）。好友面板重开时常只渲染最新一条，文本相同也可能是新发的，
+/// 按“看过”处理会吞掉命令，因此粉色维持“同键最靠下的算新”。
+fn decide_reopened_screen(prev: &[Snapshot], bubbles: &[RecognizedChatMessage]) -> Vec<Freshness> {
+    let mut freshness = vec![Freshness::Seen; bubbles.len()];
+    mark_bottom_most_command_new(bubbles, &mut freshness);
+    let seen_end = if prev.is_empty() {
+        bubbles
+            .iter()
+            .rposition(|bubble| bubble.message_type == "blue")
+            .unwrap_or(0)
+    } else {
+        overlap_end(prev, bubbles).unwrap_or(0)
+    };
+    for (slot, bubble) in freshness.iter_mut().zip(bubbles).take(seen_end) {
+        if bubble.message_type == "blue" {
+            *slot = Freshness::Seen;
+        }
+    }
+    freshness
+}
+
+/// 上一屏的末尾落在当前屏的哪里：返回“看过的部分”在当前屏中的长度，无重叠为 None。
+///
+/// 两屏是同一条消息流的两个窗口，逐个尝试整体位移，取吻合最多的一个。重叠区里吻合的
+/// 必须多于不吻合的：个别气泡会被 OCR 读错，不能因此把整屏旧命令判新。并列时取看过
+/// 部分较短的，避免吞掉与上一条同文的新命令。重开后布局可能整体变化，不比较 y。
+///
+/// 当前屏也可能停在上一屏末尾之前（淡入只画出一部分、被往上翻过），此时整屏都看过；
+/// 但至少要吻合两条才算数：只剩一条时，它更可能是重发的同文命令。
+fn overlap_end(prev: &[Snapshot], bubbles: &[RecognizedChatMessage]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    // `end` 是上一屏最后一条在当前屏中的下标 + 1，超出当前屏表示它还没有显示出来。
+    for end in 1..bubbles.len() + prev.len() {
+        let hidden = end.saturating_sub(bubbles.len());
+        let overlap = end.min(prev.len()) - hidden;
+        let matches = (hidden + 1..=hidden + overlap)
+            .filter(|back| same_bubble(&prev[prev.len() - back], &bubbles[end - back]))
+            .count();
+        let enough = matches * 2 > overlap && (hidden == 0 || matches >= 2);
+        if enough && best.is_none_or(|(most, _)| matches > most) {
+            best = Some((matches, end.min(bubbles.len())));
+        }
+    }
+    best.map(|(_, end)| end)
+}
+
 /// 把“底部追加区”的判定应用到一段气泡：命令候选只有同键最靠下的那条算新。
 /// C1'：OCR 常把同一条命令读成多行/多块，只认最靠下的。
 fn mark_bottom_most_command_new(bubbles: &[RecognizedChatMessage], freshness: &mut [Freshness]) {
@@ -306,6 +359,11 @@ fn mark_bottom_most_command_new(bubbles: &[RecognizedChatMessage], freshness: &m
 }
 
 fn bubble_matches(prev: &Snapshot, cur: &RecognizedChatMessage, delta: i32) -> bool {
+    (cur.block.y - prev.y - delta).abs() <= POS_TOL && same_bubble(prev, cur)
+}
+
+/// 不看位置，只按颜色、发送者与文本判断是否同一条气泡。
+fn same_bubble(prev: &Snapshot, cur: &RecognizedChatMessage) -> bool {
     if prev.message_type != cur.message_type {
         return false;
     }
@@ -313,9 +371,6 @@ fn bubble_matches(prev: &Snapshot, cur: &RecognizedChatMessage, delta: i32) -> b
         if !a.is_empty() && !b.is_empty() && normalize_chat_text(a) != normalize_chat_text(b) {
             return false;
         }
-    }
-    if (cur.block.y - prev.y - delta).abs() > POS_TOL {
-        return false;
     }
     // 命令候选必须精确匹配：命令短、分支多，允许编辑距离会把 &M3 与 &M4 误并成同一气泡。
     // 只有非命令（闲聊/回复）才允许有界编辑距离的近似匹配。

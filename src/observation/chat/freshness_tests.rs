@@ -1020,3 +1020,151 @@ fn replay_s017_duplicate_adjacent() {
     assert_eq!(new_indices(&decision), vec![4]);
     assert_eq!(decision.freshness[3], Freshness::Seen);
 }
+
+// ---------------------------------------------------------------------------
+// 聊天框长时间消失后重开：旧消息不得重新交付，新追加的命令不得被吞。
+//
+// 现场（2026-12-12 日志）：生产侧对每一帧“看不到聊天框”都上报 `Long`，重开首帧
+// 因此把屏上看过的旧命令整批判新，已经执行过的点歌与切歌又跑了一遍。
+// ---------------------------------------------------------------------------
+
+/// 先看到 `before`，聊天框长时间消失，再看到 `after`。
+fn reopen_after_long_absence(before: &[&str], after: &[&str]) -> FrameDecision {
+    let mut state = SequenceFreshness::default();
+    observe_texts(&mut state, Some(BaselineKind::AppStart), before);
+    state.mark_view_absent(super::ViewAbsence::Long);
+    observe_texts(&mut state, None, after)
+}
+
+#[test]
+fn reopened_hall_does_not_redeliver_messages_already_seen() {
+    // 10:05 现场：切换值守时聊天框短暂消失，两分半前的点歌被再次执行。
+    let screen = ["旅者请我吃饭", "@点歌回家的路", "@确认", "没声", "不到"];
+    assert_new_at(&reopen_after_long_absence(&screen, &screen), &[]);
+}
+
+#[test]
+fn reopened_hall_delivers_only_what_was_appended_while_hidden() {
+    // 13:20 现场：隐藏期间确实来了两条新命令，都必须交付。
+    let decision = reopen_after_long_absence(
+        &["@下一首", "播放: 黄金城的祷颂"],
+        &["@下一首", "播放：黄金城的祷颂", "@下一首", "@大厅检测"],
+    );
+    assert_new_at(&decision, &[2, 3]);
+}
+
+#[test]
+fn reopened_hall_showing_older_history_keeps_it_old() {
+    // 重开后的窗口比消失前更高，带出了更早的历史。
+    let decision = reopen_after_long_absence(
+        &["播放: 黄金城的祷颂"],
+        &["@下一首", "播放: 黄金城的祷颂", "@大厅检测"],
+    );
+    assert_new_at(&decision, &[2]);
+}
+
+#[test]
+fn reopened_hall_tolerates_one_misread_line_in_the_overlap() {
+    let decision = reopen_after_long_absence(
+        &["@下一首", "播放: 黄金城的祷颂", "你好呀朋友们"],
+        &["@下一首", "&%*", "你好呀朋友们", "@暂停"],
+    );
+    assert_new_at(&decision, &[3]);
+}
+
+#[test]
+fn reopened_hall_drawn_only_partially_is_still_old() {
+    let before = ["@点歌回家的路", "@确认", "播放: 回家的路", "没声"];
+    assert_new_at(&reopen_after_long_absence(&before, &before[..2]), &[]);
+    // 只剩一条时无法与“重发同文命令”区分，宁可交付。
+    assert_new_at(&reopen_after_long_absence(&before, &before[..1]), &[0]);
+}
+
+#[test]
+fn reopened_hall_repeating_the_last_command_is_new() {
+    let decision = reopen_after_long_absence(&["@下一首"], &["@下一首", "@下一首"]);
+    assert_new_at(&decision, &[1]);
+}
+
+#[test]
+fn reopened_hall_without_any_common_message_is_all_new() {
+    // 旧消息已全部滚走：整屏都是新的，维持原有行为。
+    let decision = reopen_after_long_absence(&["甲说话", "乙说话"], &["@点歌 晴天", "@下一首"]);
+    assert_new_at(&decision, &[0, 1]);
+}
+
+#[test]
+fn first_screen_after_hidden_start_delivers_only_the_newest_hall_message() {
+    // 14:25 现场：重启时没有聊天框，半小时前的切歌与点歌在聊天框出现后被重新执行。
+    // 进程没有旧画面可比对，只认把聊天框顶出来的最后一条。
+    let mut state = SequenceFreshness::default();
+    state.mark_view_absent(super::ViewAbsence::Long);
+    let decision = observe_texts(
+        &mut state,
+        None,
+        &["@下一首", "@下一首", "@点歌痴人说梦", "奶蛙奶蛙"],
+    );
+    assert_new_at(&decision, &[3]);
+}
+
+#[test]
+fn repeated_long_absences_keep_the_last_seen_screen() {
+    let mut state = SequenceFreshness::default();
+    let screen = ["@点歌回家的路", "播放: 回家的路"];
+    observe_texts(&mut state, Some(BaselineKind::AppStart), &screen);
+    for _ in 0..3 {
+        state.mark_view_absent(super::ViewAbsence::Long);
+        assert_new_at(&observe_texts(&mut state, None, &screen), &[]);
+    }
+}
+
+#[test]
+fn reopened_friend_chat_still_delivers_a_repeated_command() {
+    // 好友面板重开时常只渲染最新一条：文本相同也可能是新发的，粉色维持原有行为。
+    let mut state = SequenceFreshness::default();
+    let command = [bubble(0, "#手牌", "pink")];
+    observe(&mut state, Some(BaselineKind::AppStart), &command);
+    state.mark_view_absent(super::ViewAbsence::Long);
+    assert_new_at(&observe(&mut state, None, &command), &[0]);
+}
+
+/// 走完整的时间线：与生产一样以 `Long` 上报消失，旧命令不得再次进入待处理。
+#[test]
+fn timeline_does_not_requeue_old_hall_commands_after_the_chat_box_returns() {
+    use super::{ChatIdentity, ChatTimeline};
+    use std::time::Instant;
+
+    let shared = ChatTimeline::new();
+    let show = |bubbles: Vec<RecognizedChatMessage>| {
+        shared
+            .publish(Instant::now(), ChatIdentity::PrimaryHall, bubbles)
+            .unwrap()
+    };
+    let pending = |snapshot: &super::ChatTimelineSnapshot| -> Vec<String> {
+        snapshot
+            .messages
+            .iter()
+            .filter(|message| shared.is_business_pending(&message.id).unwrap())
+            .map(|message| message.text.clone())
+            .collect()
+    };
+    // 这两条从未执行过，命令锁里没有它们：只能靠新旧判定拦住。
+    show(frame(&["@点歌痴人说梦", "@下一首", "播放: 日冕"]));
+    shared
+        .publish_no_chat(Instant::now(), "menu opened", super::ViewAbsence::Long)
+        .unwrap();
+    let reopened = show(frame(&["@点歌痴人说梦", "@下一首", "播放: 日冕"]));
+    assert!(pending(&reopened).is_empty(), "{:?}", pending(&reopened));
+
+    shared
+        .publish_no_chat(Instant::now(), "menu opened", super::ViewAbsence::Long)
+        .unwrap();
+    let appended = show(frame(&[
+        "@点歌痴人说梦",
+        "@下一首",
+        "播放: 日冕",
+        "@下一首",
+    ]));
+    assert_eq!(pending(&appended), ["@下一首"]);
+    assert!(appended.messages[3].is_new, "隐藏期间新发的命令必须交付");
+}
