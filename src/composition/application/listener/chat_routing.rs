@@ -306,8 +306,10 @@ pub(in crate::composition::application) fn acknowledge_unrecognized_primary_mess
             &observed.id,
             captured_at,
             &observed.message.text,
-            None,
-            None,
+            // 必须是扫描层给出的原始字段：后续帧用同样的字段比较修订，
+            // 传 `None` 会让每一帧都被当成「有效修订」重新交付。
+            observed.message.sender.as_deref(),
+            observed.raw_sender.as_deref(),
         )?;
     } else {
         // 仅粉色首屏历史永久消费；蓝色首屏的未识别文本仍可由有效修订交付。
@@ -379,6 +381,25 @@ pub(in crate::composition::application) fn acknowledge_primary_command(
             chat_identity_label(&message_id.chat)
         );
     }
+    Ok(())
+}
+
+/// 一级大厅的 AI 聊天提问已派发：永久确认并写锁，与命令派发同一语义。
+///
+/// 只做「忽略本次修订」不够：发送回答会切到二级界面再切回来，时间线随之重建、
+/// 气泡换新 id，屏上那条旧提问会被当成新消息再答一遍。锁按文本与屏幕位置识别，
+/// 能跨过这次重建；下方新发的同文提问位置更低，仍会正常触发。
+pub(in crate::composition::application) fn acknowledge_primary_ai_question(
+    chat_timeline: &crate::observation::chat::ChatTimeline,
+    observed: &PrimaryObservedMessage,
+    captured_at: Instant,
+) -> Result<()> {
+    chat_timeline.acknowledge_command_at_revision(
+        &observed.id,
+        captured_at,
+        &observed.message.text,
+        lock_anchor_for(&observed.id, observed.message.block.y),
+    )?;
     Ok(())
 }
 
@@ -570,6 +591,7 @@ impl AppServices {
                             Ok(PrimaryObservedMessage {
                                 id: message.id,
                                 is_new,
+                                raw_sender: message.raw_sender,
                                 message: ChatMessage {
                                     sender: message.sender,
                                     text: message.text,
@@ -767,8 +789,9 @@ impl AppServices {
                         // 判定，而不是提前看「像不像命令」。`looks_like_command` 只是
                         // 样式启发，一条形似命令但没被任何模块认领的消息，在一级会去
                         // 尝试 AI 触发，在二级不该被判死。
-                        if is_hall && outcome.unrecognized {
-                            self.enqueue_ai_chat_keyword(
+                        let ai_dispatched = is_hall
+                            && outcome.unrecognized
+                            && self.enqueue_ai_chat_keyword(
                                 &id,
                                 &ai_candidate,
                                 ai_sender.as_deref(),
@@ -776,10 +799,11 @@ impl AppServices {
                                 snapshot.captured_at,
                                 lock_anchor,
                             )?;
-                        }
-                        // 缺陷 1：只有真正作为命令派发成功才写锁；
+                        // 缺陷 1：只有真正派发成功（命令或 AI 提问）才写锁；
                         // 普通闲聊/被禁用/未路由只 ack，绝不能挤掉真命令条目。
-                        if outcome.unrecognized {
+                        if ai_dispatched {
+                            complete_secondary_claim(claim, true)?;
+                        } else if outcome.unrecognized {
                             claim.complete_unrecognized(
                                 revision_sender.as_deref(),
                                 revision_raw_sender.as_deref(),
@@ -1153,8 +1177,9 @@ impl AppServices {
 
             // 关键词 AI 聊天：不是 @ 命令，因此在路由失败后单独判定。
             // 与命令互斥：一条消息要么是命令，要么是闲聊触发，不会被处理两次。
-            if routed.is_none() && observed.is_new {
-                self.enqueue_ai_chat_keyword(
+            let ai_dispatched = routed.is_none()
+                && observed.is_new
+                && self.enqueue_ai_chat_keyword(
                     &observed.id,
                     &message,
                     // 昵称已由扫描层从正文剥出。
@@ -1163,7 +1188,6 @@ impl AppServices {
                     captured_at,
                     lock_anchor_for(&observed.id, message.block.y),
                 )?;
-            }
 
             if sample_as_question && routed.is_none() {
                 if let Some(mut question) =
@@ -1185,6 +1209,10 @@ impl AppServices {
                         compact_for_log(&message.text)
                     );
                 }
+                continue;
+            }
+            if ai_dispatched {
+                acknowledge_primary_ai_question(&self.ui.chat_timeline, observed, captured_at)?;
                 continue;
             }
             let Some(parsed_command) = routed else {
@@ -1332,7 +1360,10 @@ impl AppServices {
 
     /// 关键词触发的 AI 聊天：把命中的闲聊转成一次 `AiChatCommand::Ask`。
     ///
-    /// 不是命令：不写成功命令锁、不参与命令路由；只受冷却与开关约束。
+    /// 不是命令：不参与命令路由，只受冷却与开关约束。
+    ///
+    /// 返回 `true` 表示提问已派发，调用方必须把这条消息当成已执行来收尾（确认并写锁），
+    /// 否则它留在屏幕上的每一帧都会再问一次；`false` 表示没有触发，按普通闲聊处理。
     pub(in crate::composition::application) fn enqueue_ai_chat_keyword(
         &self,
         message_id: &crate::observation::chat::ObservedChatMessageId,
@@ -1341,7 +1372,7 @@ impl AppServices {
         account: Option<&miliastra_kernel::chat_source::CommandAccount>,
         captured_at: Instant,
         lock_anchor: crate::observation::chat::LockAnchor,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let config = self.shared.live_configs.snapshot().ai_chat.clone();
         // 大厅消息没有独立 sender 字段，昵称在文本行首，与命令信封共用同一套切分。
         //
@@ -1391,7 +1422,7 @@ impl AppServices {
                             "不带账号（只能按昵称查身份）"
                         }
                     );
-                    return Ok(());
+                    return Ok(false);
                 }
                 // 不打印 `sender`：外部源缺昵称时它是 `account.uid`（见上方回退说明），
                 // 属真实玩家标识；提问者身份已由角色表达，足够排查。
@@ -1412,7 +1443,7 @@ impl AppServices {
                     message_source_label(&message.message_type),
                     compact_for_log(&message.text)
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
         let mut routed = RoutedCommand::console(
@@ -1448,7 +1479,7 @@ impl AppServices {
             routed,
         };
         self.enqueue_pending_command(pending)?;
-        Ok(())
+        Ok(true)
     }
 
     /// 全局命令开关只约束「大厅普通成员」；好友与已映射角色不受影响。

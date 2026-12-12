@@ -20,6 +20,9 @@ const SHARED_CHAT_HISTORY_CAPACITY: usize = 64;
 pub(crate) struct PrimaryObservedMessage {
     pub(crate) id: ObservedChatMessageId,
     pub(crate) message: ChatMessage,
+    /// 扫描层剥出的原始发送者。忽略本次修订时必须原样带回时间线，
+    /// 否则与后续帧的修订逐字段比较永远不相等，同一条消息会每帧重新交付。
+    pub(crate) raw_sender: Option<String>,
     pub(crate) is_new: bool,
 }
 

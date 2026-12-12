@@ -888,6 +888,7 @@ fn observed_message(sequence: u64, text: &str, is_new: bool) -> PrimaryObservedM
             text: text.to_string(),
             sender: None,
         },
+        raw_sender: None,
         is_new,
     }
 }
@@ -944,6 +945,7 @@ fn blue_unrecognized_revision_routes_once_including_startup() {
         let observed = PrimaryObservedMessage {
             id: message.id.clone(),
             is_new: true,
+            raw_sender: message.raw_sender.clone(),
             message: ChatMessage {
                 text: message.text.clone(),
                 sender: message.sender.clone(),
@@ -1016,6 +1018,114 @@ fn blue_unrecognized_revision_routes_once_including_startup() {
             );
         }
     }
+}
+
+/// 一级大厅的真实消息：扫描层已把昵称从正文剥到 `sender` / `raw_sender`。
+fn primary_chatter(text: &str, y: i32) -> RecognizedChatMessage {
+    RecognizedChatMessage {
+        sender: Some("甲".into()),
+        raw_sender: Some("[甲]".into()),
+        ..chat_input(text, y)
+    }
+}
+
+fn observed_primary(
+    message: &crate::observation::chat::ChatTimelineMessage,
+) -> PrimaryObservedMessage {
+    PrimaryObservedMessage {
+        id: message.id.clone(),
+        is_new: true,
+        raw_sender: message.raw_sender.clone(),
+        message: ChatMessage {
+            text: message.text.clone(),
+            sender: message.sender.clone(),
+            message_type: message.message_type.clone(),
+            block: message.block,
+        },
+    }
+}
+
+/// 回归：带发送者的一级闲聊被忽略后，内容不变的后续帧不得重新交付。
+///
+/// 旧实现忽略时把发送者写成 `None`，而后续帧带着真实发送者，修订比较永远不相等，
+/// 同一条消息每次扫描都被当成新消息——AI 聊天因此对一句话反复作答。
+#[test]
+fn ignored_primary_chatter_with_sender_is_not_redelivered_every_frame() {
+    let shared = ChatTimeline::new();
+    let chat = ChatIdentity::PrimaryHall;
+    let first = shared
+        .publish(
+            Instant::now(),
+            chat.clone(),
+            vec![primary_chatter("今天天气不错", 40)],
+        )
+        .unwrap();
+    let observed = observed_primary(&first.messages[0]);
+    acknowledge_unrecognized_primary_message(&shared, &observed, first.captured_at, true).unwrap();
+    for _ in 0..3 {
+        let repeated = shared
+            .publish(
+                Instant::now(),
+                chat.clone(),
+                vec![primary_chatter("今天天气不错", 40)],
+            )
+            .unwrap();
+        assert_eq!(repeated.messages[0].id, observed.id);
+        assert!(
+            !shared
+                .is_business_pending_at(&observed.id, repeated.captured_at)
+                .unwrap(),
+            "内容没变的闲聊不能每帧重新交付"
+        );
+    }
+}
+
+/// 回归：AI 提问派发后，停在屏上的同一句话不得再次触发，发送回答引起的视图重建也不行。
+#[test]
+fn dispatched_ai_question_stays_consumed_across_frames_and_view_rebuild() {
+    use super::chat_routing::acknowledge_primary_ai_question;
+
+    let shared = ChatTimeline::new();
+    let chat = ChatIdentity::PrimaryHall;
+    let question = primary_chatter("橘子你在干什么", 75);
+    let first = shared
+        .publish(Instant::now(), chat.clone(), vec![question.clone()])
+        .unwrap();
+    let observed = observed_primary(&first.messages[0]);
+    acknowledge_primary_ai_question(&shared, &observed, first.captured_at).unwrap();
+
+    let repeated = shared
+        .publish(Instant::now(), chat.clone(), vec![question])
+        .unwrap();
+    assert!(
+        !shared
+            .is_business_pending(&repeated.messages[0].id)
+            .unwrap(),
+        "同一句提问停在屏上时不能再次触发"
+    );
+
+    shared
+        .publish_no_chat(
+            Instant::now(),
+            "reply switches to secondary view",
+            crate::observation::chat::ViewAbsence::Transient,
+        )
+        .unwrap();
+    // 机器人的回答把旧提问向上顶了一行。
+    let rebuilt = shared
+        .publish(
+            Instant::now(),
+            chat,
+            vec![
+                primary_chatter("橘子你在干什么", 40),
+                primary_chatter("在大厅里发呆。", 75),
+            ],
+        )
+        .unwrap();
+    assert!(
+        !shared.is_business_pending(&rebuilt.messages[0].id).unwrap(),
+        "回答发出后视图重建，旧提问不能再答一遍"
+    );
 }
 
 /// 一级 write_lock 分支：真正派发成功写锁；被禁用只 ack 不写锁。
@@ -1102,6 +1212,7 @@ fn blue_startup_is_candidate_and_success_lock_survives_view_rebuild() {
     let observed = PrimaryObservedMessage {
         id: message.id.clone(),
         is_new: message.is_new,
+        raw_sender: message.raw_sender.clone(),
         message: ChatMessage {
             text: message.text.clone(),
             sender: message.sender.clone(),

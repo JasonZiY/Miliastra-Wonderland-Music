@@ -412,7 +412,7 @@
         },
         {
           "path": "src/composition/application/listener/chat_routing.rs",
-          "count": 16
+          "count": 17
         },
         {
           "path": "src/composition/application/listener/display.rs",
@@ -2124,8 +2124,8 @@
       "pub_items": 13
     },
     "src/composition/application/listener/chat_routing.rs": {
-      "lines": 1895,
-      "pub_items": 36
+      "lines": 1926,
+      "pub_items": 37
     },
     "src/composition/application/listener/display.rs": {
       "lines": 346,
@@ -2736,7 +2736,7 @@
       "pub_items": 5
     },
     "src/observation/chat/stream.rs": {
-      "lines": 614,
+      "lines": 617,
       "pub_items": 20
     },
     "src/observation/chat/timeline.rs": {
