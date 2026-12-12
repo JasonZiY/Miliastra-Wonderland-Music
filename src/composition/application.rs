@@ -1125,6 +1125,40 @@ impl PendingTask {
         }
     }
 
+    /// 第一步就要在大厅发话、而发话前又不会主动把游戏切到前台的任务。
+    ///
+    /// 游戏不在前台时它们一开始就会失败，点歌和提问随之丢掉，所以留在队列里等。
+    /// 切歌、暂停这类先生效再播报的照常执行；大厅检测、邀请等会自己激活窗口，也不用等。
+    fn needs_game_window(&self) -> bool {
+        match self {
+            Self::ConsoleChat { .. } => true,
+            Self::Command(pending) => match &pending.routed.command {
+                ModuleCommand::SongRequest(_)
+                | ModuleCommand::AiChat(_)
+                | ModuleCommand::Tarot(_) => true,
+                ModuleCommand::Playback(command) => matches!(
+                    command,
+                    PlaybackCommand::Status
+                        | PlaybackCommand::Lyrics
+                        | PlaybackCommand::LyricsFor(_)
+                        | PlaybackCommand::Queue
+                ),
+                ModuleCommand::Playlist(command) => matches!(
+                    command,
+                    crate::features::playlist::PlaylistCommand::Help
+                        | crate::features::playlist::PlaylistCommand::Open
+                ),
+                ModuleCommand::Administration(command) => matches!(
+                    command,
+                    AdministrationCommand::Help | AdministrationCommand::EntertainmentHelp
+                ),
+                ModuleCommand::Hall(command) => matches!(command, HallCommand::Time),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn is_playback_task(&self) -> bool {
         match self {
             Self::AdvanceQueue { .. } => true,

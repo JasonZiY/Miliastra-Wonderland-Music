@@ -390,6 +390,7 @@ impl FormalTaskRuntime {
         let client = FormalTaskClient::new(handle, business.clone(), task_engine.clone());
         let execution_context = build_context(client.clone());
         let coordinator = execution_context.services.ui.coordinator.clone();
+        let game_ui = execution_context.services.ui.game_ui.clone();
         *context
             .context
             .lock()
@@ -402,6 +403,8 @@ impl FormalTaskRuntime {
             client,
             Some(context),
             Some(coordinator),
+            // 只有确知窗口在、但不在前台时才等；窗口都找不到就照常执行，让错误立刻报出来。
+            Box::new(move || game_ui.window_foreground().unwrap_or(true)),
         )
     }
 
@@ -466,6 +469,7 @@ impl FormalTaskRuntime {
                     PostSettleConfig::Fixed(post_settle),
                     &hook,
                     coordinator,
+                    &|| true,
                 ) {
                     log::error!(
                         "正式任务运行时异常退出（步骤：正式任务主循环取任务并执行），此后不再有正式任务被执行；已入队的点歌/管理/邀请等任务会一直停在待处理，玩家看到的表现是「命令没反应」：{error:#}"
@@ -495,6 +499,7 @@ impl FormalTaskRuntime {
         client: FormalTaskClient,
         context: Option<Arc<FormalTaskExecutionState>>,
         coordinator: Option<UiCoordinator>,
+        game_window_ready: Box<GameWindowProbe>,
     ) -> Result<Self> {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let worker_engine = task_engine.clone();
@@ -512,6 +517,7 @@ impl FormalTaskRuntime {
                     post_settle,
                     &|_| {},
                     coordinator,
+                    &*game_window_ready,
                 ) {
                     log::error!(
                         "正式任务运行时异常退出（步骤：正式任务主循环取任务并执行），此后不再有正式任务被执行；已入队的点歌/管理/邀请等任务会一直停在待处理，玩家看到的表现是「命令没反应」：{error:#}"
@@ -622,6 +628,12 @@ struct TaskLoopBoundary {
 /// 让测试在**确定时刻**观察「循环已经停下、等下一次唤醒」，而不是固定睡眠。
 type TaskLoopIdleHook = dyn Fn(TaskLoopBoundary) + Send + Sync;
 
+/// 游戏窗口现在能不能接收输入。只在有任务要等窗口时才会问。
+type GameWindowProbe = dyn Fn() -> bool + Send + Sync;
+
+/// 有任务在等游戏窗口时，多久看一次它回没回到前台。
+const GAME_WINDOW_POLL: Duration = Duration::from_millis(500);
+
 /// 正式任务主循环「进入等待」的测试闸门（生产路径不创建）。
 ///
 /// 主循环进入 `wait_for_change` 之前调用 [`Self::open`]，把这一轮的现场写进状态
@@ -716,14 +728,27 @@ fn run_task_loop(
     post_settle: PostSettleConfig,
     idle_hook: &TaskLoopIdleHook,
     coordinator: Option<UiCoordinator>,
+    game_window_ready: &GameWindowProbe,
 ) -> Result<()> {
     let mut generation = task_engine.generation()?;
+    // 上一轮是否有任务因游戏不在前台而留在队列里，只用来控制日志各记一次。
+    let mut holding = false;
     // 空闲轮次计数：每次真正进入等待前 +1，作为「又空转了一圈」的单调证据。
     let mut idle_rounds = 0u64;
     while running.load(AtomicOrdering::SeqCst) && !stop_requested.load(AtomicOrdering::SeqCst) {
-        if !paused.load(AtomicOrdering::SeqCst)
-            && let Some(task) = task_engine.take_next_formal()?
-        {
+        let is_paused = paused.load(AtomicOrdering::SeqCst);
+        let hold = !is_paused && task_engine.awaits_game_window()? && !game_window_ready();
+        if hold != holding {
+            holding = hold;
+            if hold {
+                log::info!(
+                    "游戏窗口不在前台：要在大厅发话的命令先留在待处理队列，切回游戏后按顺序继续"
+                );
+            } else {
+                log::info!("不再等待游戏窗口，恢复按顺序执行待处理队列");
+            }
+        }
+        if !is_paused && let Some(task) = task_engine.take_next_formal_when(!hold)? {
             if paused.load(AtomicOrdering::SeqCst) {
                 task_engine.restore_formal(task)?;
             } else {
@@ -752,7 +777,11 @@ fn run_task_loop(
             rounds: idle_rounds,
             generation,
         });
-        generation = task_engine.wait_for_change(generation)?;
+        generation = if hold {
+            task_engine.wait_for_change_timeout(generation, GAME_WINDOW_POLL)?
+        } else {
+            task_engine.wait_for_change(generation)?
+        };
     }
     Ok(())
 }
@@ -978,6 +1007,7 @@ pub(crate) fn formal_task_submission(
     let label = task.label();
     let dedup_key = task.dedup_key().map(FormalTaskDedupKey::new);
     let playback_related = task.is_playback_task();
+    let needs_game_window = task.needs_game_window();
     FormalTaskSubmission::new(
         label,
         dedup_key,
@@ -988,6 +1018,7 @@ pub(crate) fn formal_task_submission(
             task,
         }),
     )
+    .needs_game_window(needs_game_window)
 }
 
 pub(crate) fn diagnostic_task_submission(
@@ -1407,6 +1438,79 @@ mod tests {
             .shutdown()
             .expect("formal task runtime shutdown");
         business_runtime.shutdown().expect("business shutdown");
+    }
+
+    /// 切回游戏后不需要再来一条新命令推一把，等着的任务自己会继续。
+    #[test]
+    fn held_task_starts_by_itself_once_the_game_window_returns() {
+        let task_engine = TaskEngineHandle::new(None);
+        let running = Arc::new(AtomicBool::new(true));
+        let in_front = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (engine, running, in_front) =
+                (task_engine.clone(), running.clone(), in_front.clone());
+            thread::spawn(move || {
+                run_task_loop(
+                    engine,
+                    running,
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicBool::new(false)),
+                    PostSettleConfig::Fixed(Duration::ZERO),
+                    &|_| {},
+                    None,
+                    &move || in_front.load(Ordering::SeqCst),
+                )
+            })
+        };
+        let submit = |label: &str, waits: bool| {
+            let (executed, execution) = mpsc::channel();
+            let task =
+                FormalTaskSubmission::new(label, None, false, Box::new(NotifyWork(executed)));
+            task_engine
+                .enqueue_formal(task.needs_game_window(waits))
+                .unwrap();
+            execution
+        };
+        let song = submit("点歌", true);
+        let skip = submit("下一首", false);
+        skip.recv_timeout(Duration::from_secs(2))
+            .expect("切歌不等窗口");
+        assert!(song.try_recv().is_err(), "游戏不在前台时点歌不得开始");
+
+        in_front.store(true, Ordering::SeqCst);
+        song.recv_timeout(Duration::from_secs(3))
+            .expect("切回游戏后点歌要自己继续");
+
+        running.store(false, Ordering::SeqCst);
+        task_engine.wake().unwrap();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn only_commands_that_must_speak_first_wait_for_the_game_window() {
+        use crate::features::ai_chat::AiChatCommand;
+        use crate::features::command::ModuleCommand;
+        use crate::features::playback::PlaybackCommand;
+        let waits = |command: ModuleCommand| {
+            PendingTask::Command(Box::new(PendingCommand {
+                lock_key: "k".into(),
+                routed: RoutedCommand::console("x", "x", command),
+            }))
+            .needs_game_window()
+        };
+        assert!(waits(ModuleCommand::AiChat(AiChatCommand::Ask {
+            question: "在吗".into()
+        })));
+        assert!(waits(ModuleCommand::Playback(PlaybackCommand::Queue)));
+        for now in [
+            PlaybackCommand::Next,
+            PlaybackCommand::Pause,
+            PlaybackCommand::Resume,
+            PlaybackCommand::Volume("50".into()),
+        ] {
+            assert!(!waits(ModuleCommand::Playback(now)));
+        }
+        assert!(!PendingTask::AdvanceQueue { reason: "测试" }.needs_game_window());
     }
 
     #[test]

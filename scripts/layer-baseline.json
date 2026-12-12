@@ -273,7 +273,7 @@
       "files": [
         {
           "path": "src/composition/application.rs",
-          "count": 36
+          "count": 38
         },
         {
           "path": "src/composition/application/ai_chat_commands.rs",
@@ -2048,11 +2048,11 @@
       "pub_items": 21
     },
     "src/composition/application.rs": {
-      "lines": 3270,
+      "lines": 3304,
       "pub_items": 33
     },
     "src/composition/application/ai_chat_commands.rs": {
-      "lines": 2331,
+      "lines": 2346,
       "pub_items": 2
     },
     "src/composition/application/commands.rs": {
@@ -2076,7 +2076,7 @@
       "pub_items": 52
     },
     "src/composition/application/formal_task.rs": {
-      "lines": 1543,
+      "lines": 1647,
       "pub_items": 22
     },
     "src/composition/application/lifecycle.rs": {
@@ -2812,12 +2812,12 @@
       "pub_items": 25
     },
     "src/runtime/scheduler.rs": {
-      "lines": 1114,
-      "pub_items": 63
+      "lines": 1205,
+      "pub_items": 65
     },
     "src/runtime/task_engine.rs": {
-      "lines": 1115,
-      "pub_items": 33
+      "lines": 1129,
+      "pub_items": 35
     },
     "src/runtime/ui.rs": {
       "lines": 4474,
@@ -2880,8 +2880,8 @@
       "pub_items": 17
     },
     "src/ui/atoms.rs": {
-      "lines": 301,
-      "pub_items": 11
+      "lines": 327,
+      "pub_items": 12
     },
     "src/ui/chat_output.rs": {
       "lines": 1072,

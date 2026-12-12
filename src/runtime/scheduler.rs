@@ -105,6 +105,7 @@ pub(crate) struct FormalTaskSubmission {
     label: String,
     dedup_key: Option<FormalTaskDedupKey>,
     playback_related: bool,
+    needs_game_window: bool,
     work: Box<dyn FormalTaskWork>,
 }
 
@@ -119,8 +120,15 @@ impl FormalTaskSubmission {
             label: label.into(),
             dedup_key,
             playback_related,
+            needs_game_window: false,
             work,
         }
+    }
+
+    /// 标记这个任务要等游戏窗口在前台才能开始。
+    pub(crate) fn needs_game_window(mut self, needed: bool) -> Self {
+        self.needs_game_window = needed;
+        self
     }
 }
 
@@ -231,6 +239,7 @@ struct QueuedFormalTask {
     label: String,
     dedup_key: Option<FormalTaskDedupKey>,
     playback_related: bool,
+    needs_game_window: bool,
     cancellation: FormalTaskCancellationToken,
     work: Box<dyn FormalTaskWork>,
 }
@@ -240,6 +249,7 @@ pub(crate) struct FormalTaskLease {
     label: String,
     dedup_key: Option<FormalTaskDedupKey>,
     playback_related: bool,
+    needs_game_window: bool,
     cancellation: FormalTaskCancellationToken,
     work: Box<dyn FormalTaskWork>,
 }
@@ -344,6 +354,8 @@ pub(crate) struct FormalScheduler {
     next_lane_lease_id: u64,
     formal_epoch: u64,
     queued: VecDeque<QueuedFormalTask>,
+    /// 最近一次取任务时游戏窗口是否在前台。
+    game_window_ready: bool,
     active: Option<ActiveSchedulerWork>,
     records: VecDeque<FormalTaskRecord>,
     // 正式状态源独立于人的展示窗口；未完成任务不参与终态容量淘汰。
@@ -362,6 +374,7 @@ impl FormalScheduler {
             next_lane_lease_id: 1,
             formal_epoch: 0,
             queued: VecDeque::new(),
+            game_window_ready: true,
             active: None,
             records: VecDeque::new(),
             formal_records: BTreeMap::new(),
@@ -411,7 +424,7 @@ impl FormalScheduler {
     }
 
     pub(crate) fn take_next_diagnostic(&mut self) -> Option<DiagnosticTaskLease> {
-        if self.active.is_some() || !self.queued.is_empty() {
+        if self.active.is_some() || self.queued.iter().any(|task| self.can_start(task)) {
             return None;
         }
         let task = self.diagnostic_queued.pop_front()?;
@@ -535,6 +548,7 @@ impl FormalScheduler {
             label: label.clone(),
             dedup_key: submission.dedup_key,
             playback_related: submission.playback_related,
+            needs_game_window: submission.needs_game_window,
             cancellation: FormalTaskCancellationToken::default(),
             work: submission.work,
         });
@@ -573,7 +587,11 @@ impl FormalScheduler {
                 ActiveSchedulerWork::Diagnostic { .. } => SchedulerLane::Diagnostic,
             }),
             formal_epoch: self.formal_epoch,
-            pending_playback_related: self.queued.iter().any(|task| task.playback_related),
+            // 还在等游戏窗口的点歌不算：否则等待期间自动下一曲会一直被它挡住。
+            pending_playback_related: self
+                .queued
+                .iter()
+                .any(|task| task.playback_related && self.can_start(task)),
             pending_diagnostic: !self.diagnostic_queued.is_empty(),
             pending_deferred: false,
         }
@@ -612,11 +630,26 @@ impl FormalScheduler {
             .any(|task| task.dedup_key.as_ref() == Some(key))
     }
 
-    pub(crate) fn take_next(&mut self) -> Option<FormalTaskLease> {
+    fn can_start(&self, task: &QueuedFormalTask) -> bool {
+        self.game_window_ready || !task.needs_game_window
+    }
+
+    /// 排队的任务里有没有要等游戏窗口的。
+    pub(crate) fn awaits_game_window(&self) -> bool {
+        self.queued.iter().any(|task| task.needs_game_window)
+    }
+
+    /// 取下一个能开始的任务。
+    ///
+    /// 游戏窗口不在前台时，要等窗口的任务留在原位，后面不需要窗口的先执行；
+    /// 窗口回到前台后，留下的仍按提交顺序执行。
+    pub(crate) fn take_next(&mut self, game_window_ready: bool) -> Option<FormalTaskLease> {
+        self.game_window_ready = game_window_ready;
         if self.active.is_some() {
             return None;
         }
-        let queued = self.queued.pop_front()?;
+        let index = self.queued.iter().position(|task| self.can_start(task))?;
+        let queued = self.queued.remove(index)?;
         self.active = Some(ActiveSchedulerWork::Formal {
             id: queued.id,
             label: queued.label.clone(),
@@ -634,6 +667,7 @@ impl FormalScheduler {
             label: queued.label,
             dedup_key: queued.dedup_key,
             playback_related: queued.playback_related,
+            needs_game_window: queued.needs_game_window,
             cancellation: queued.cancellation,
             work: queued.work,
         })
@@ -653,6 +687,7 @@ impl FormalScheduler {
             label: lease.label,
             dedup_key: lease.dedup_key,
             playback_related: lease.playback_related,
+            needs_game_window: lease.needs_game_window,
             cancellation: lease.cancellation,
             work: lease.work,
         });
@@ -985,6 +1020,62 @@ mod tests {
         assert_eq!(scheduler.snapshot().pending_labels().len(), 3);
     }
 
+    /// 游戏不在前台：点歌留在原位，不挡切歌、自动下一曲和面板工具；回来后按原顺序执行。
+    #[test]
+    fn tasks_waiting_for_the_game_window_keep_order_and_block_nothing_else() {
+        struct Diagnostic;
+        impl DiagnosticTaskWork for Diagnostic {
+            fn execute(self: Box<Self>) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+        }
+        let mut scheduler = FormalScheduler::new();
+        for (label, waits) in [("点歌 甲", true), ("下一首", false), ("点歌 乙", true)] {
+            let task = FormalTaskSubmission::new(label, None, waits, Box::new(NoopWork));
+            scheduler.enqueue(task.needs_game_window(waits)).unwrap();
+        }
+        let finish = |scheduler: &mut FormalScheduler, lease: FormalTaskLease| {
+            let done = FormalTaskCompletion::Succeeded(String::new());
+            scheduler.complete(lease.task_id(), done).unwrap();
+            lease.label().to_owned()
+        };
+        assert!(scheduler.awaits_game_window());
+
+        let lease = scheduler.take_next(false).unwrap();
+        assert_eq!(finish(&mut scheduler, lease), "下一首");
+        assert!(scheduler.take_next(false).is_none());
+        let waiting = scheduler.snapshot();
+        assert_eq!(waiting.pending_labels(), ["点歌 甲", "点歌 乙"]);
+        assert!(
+            !waiting.pending_playback_related(),
+            "等窗口的点歌不能挡住自动下一曲"
+        );
+        scheduler
+            .enqueue_diagnostic(DiagnosticTaskSubmission::new(
+                "面板工具",
+                Box::new(Diagnostic),
+            ))
+            .unwrap();
+        let tool = scheduler.take_next_diagnostic().expect("面板工具不必等");
+        scheduler
+            .complete_diagnostic(
+                tool.task_id(),
+                DiagnosticTaskCompletion::Succeeded(String::new()),
+            )
+            .unwrap();
+
+        // 取走又放回（例如刚取到就被暂停）不能丢掉等待标记。
+        let lease = scheduler.take_next(true).unwrap();
+        scheduler.restore(lease).unwrap();
+        assert!(scheduler.take_next(false).is_none());
+
+        for expected in ["点歌 甲", "点歌 乙"] {
+            let lease = scheduler.take_next(true).unwrap();
+            assert_eq!(finish(&mut scheduler, lease), expected);
+        }
+        assert!(!scheduler.awaits_game_window());
+    }
+
     #[test]
     fn completed_task_releases_its_dedup_key() {
         let mut scheduler = FormalScheduler::new();
@@ -996,7 +1087,7 @@ mod tests {
             FormalTaskEnqueueOutcome::Duplicate => panic!("first enqueue must queue"),
         };
 
-        let lease = scheduler.take_next().expect("queued task lease");
+        let lease = scheduler.take_next(true).expect("queued task lease");
         scheduler
             .complete(
                 receipt.task_id,
@@ -1016,7 +1107,7 @@ mod tests {
     fn formal_statuses_keep_all_unfinished_tasks_and_bound_terminals_by_completion() {
         let mut scheduler = FormalScheduler::new();
         scheduler.enqueue(submission("old running", None)).unwrap();
-        let old = scheduler.take_next().unwrap();
+        let old = scheduler.take_next(true).unwrap();
         let mut queued_ids = Vec::new();
         for _ in 0..1200 {
             let FormalTaskEnqueueOutcome::Queued(receipt) =
@@ -1108,7 +1199,7 @@ mod tests {
         assert!(scheduler.contains_dedup_key(&key));
 
         // 任务进入执行后不再占用去重键，新推进任务仍可入队。
-        let _lease = scheduler.take_next().expect("task lease");
+        let _lease = scheduler.take_next(true).expect("task lease");
         assert!(!scheduler.contains_dedup_key(&key));
     }
 }

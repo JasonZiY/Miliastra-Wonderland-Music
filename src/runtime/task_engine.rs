@@ -199,10 +199,24 @@ impl TaskEngineHandle {
         Ok(task)
     }
 
+    /// 取下一个任务，视作游戏窗口在前台。
+    #[cfg(test)]
     pub(crate) fn take_next_formal(&self) -> Result<Option<FormalTaskLease>, TaskEngineError> {
+        self.take_next_formal_when(true)
+    }
+
+    /// 排队的正式任务里有没有要等游戏窗口的。
+    pub(crate) fn awaits_game_window(&self) -> Result<bool, TaskEngineError> {
+        Ok(self.lock_state()?.scheduler.awaits_game_window())
+    }
+
+    pub(crate) fn take_next_formal_when(
+        &self,
+        game_window_ready: bool,
+    ) -> Result<Option<FormalTaskLease>, TaskEngineError> {
         let (task, projection) = {
             let mut state = self.lock_state()?;
-            let task = state.scheduler.take_next();
+            let task = state.scheduler.take_next(game_window_ready);
             let projection = task.as_ref().map(|_| {
                 Self::mark_changed(&mut state, &self.inner.changed);
                 Self::projection(&state)

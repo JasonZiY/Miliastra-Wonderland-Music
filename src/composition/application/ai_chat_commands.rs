@@ -9,6 +9,12 @@
 
 use super::*;
 
+/// 提问等了这么久才轮到执行就不再回答。
+///
+/// 游戏不在前台时提问会留在队列里等；切回来后逐条回答很久以前的闲聊只会刷屏，
+/// 还会挡住后面的新命令。
+const STALE_QUESTION_AFTER: Duration = Duration::from_secs(180);
+
 /// 图片/视觉相关错误判定：模型不支持图片时通常以 400/415/422 拒绝整个请求。
 /// 只匹配明确的图片、内容或媒体关键词，避免把余额不足、模型不存在当成图片拒绝。
 fn is_image_rejection(error: &anyhow::Error) -> bool {
@@ -456,6 +462,15 @@ impl AppServices {
             ai_chat::AiChatCommand::Ask { question } => {
                 let question = question.trim();
                 if question.is_empty() {
+                    return Ok(());
+                }
+                let waited = command_observed_at(parsed).elapsed();
+                if waited > STALE_QUESTION_AFTER {
+                    log::info!(
+                        "AI 聊天未回答：这句提问等了 {} 秒才轮到执行，已经过时「{}」",
+                        waited.as_secs(),
+                        redacted_chat_text(question)
+                    );
                     return Ok(());
                 }
                 if question.chars().count() > ai_chat::MAX_QUESTION_CHARS {

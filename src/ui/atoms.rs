@@ -27,6 +27,11 @@ pub(crate) trait GameUiBackend: Send + Sync + 'static {
     fn click_point(&self, point: PointConfig) -> Result<()>;
     fn ensure_ready(&self, after_activate_ms: u64) -> Result<()>;
     fn close_window(&self) -> Result<()>;
+
+    /// 游戏窗口是否在前台；找不到窗口或后端不支持观测时报错。
+    fn window_foreground(&self) -> Result<bool> {
+        anyhow::bail!("foreground observation is unavailable")
+    }
 }
 
 #[derive(Clone)]
@@ -80,6 +85,11 @@ impl GameUi {
             anyhow::bail!("调试模式已禁用游戏内输入，请通过外部 API 操作");
         }
         self.backend.close_window()
+    }
+
+    /// 只读观测，不激活窗口。
+    pub(crate) fn window_foreground(&self) -> Result<bool> {
+        self.backend.window_foreground()
     }
 
     pub(crate) fn runtime(handle: UiRuntimeHandle) -> Self {
@@ -188,6 +198,18 @@ impl UiRoutine for CloseWindowRoutine {
     }
 }
 
+struct WindowForegroundRoutine;
+
+impl sealed::UiRoutineSealed for WindowForegroundRoutine {}
+
+impl UiRoutine for WindowForegroundRoutine {
+    type Output = Result<bool>;
+
+    fn execute(self, context: &mut UiRoutineContext<'_>) -> Self::Output {
+        context.device().window_foreground()
+    }
+}
+
 impl GameUiBackend for RuntimeGameUiBackend {
     fn capture(&self) -> Result<DynamicImage> {
         Ok(self.execute(CaptureFrame)??.into_image())
@@ -224,6 +246,10 @@ impl GameUiBackend for RuntimeGameUiBackend {
     fn close_window(&self) -> Result<()> {
         self.execute(CloseWindowRoutine)??;
         Ok(())
+    }
+
+    fn window_foreground(&self) -> Result<bool> {
+        self.execute(WindowForegroundRoutine)?
     }
 }
 
