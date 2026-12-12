@@ -320,6 +320,46 @@ pub(super) fn playback_mode_route(
     serde_json::to_string(&json!({ "ok": true, "mode": label })).map_err(internal_error)
 }
 
+/// 播放池列表页大小上限。
+const POOL_TRACKS_MAX_LIMIT: usize = 500;
+/// 播放池列表默认页大小。
+const POOL_TRACKS_DEFAULT_LIMIT: usize = 100;
+
+/// GET /playback/pool?offset=&limit= ：播放池歌曲，最近入池的在前。
+///
+/// 播放池是队列放完后随机续播的候选；池里只存曲目本身、不存入池时间，所以这里
+/// 只保证顺序。条目直接用 `PlayableTrack` 的形状，面板可原样回传给
+/// `/player/play-track`（`resolverLocator` 缺失会让部分平台的歌无法解析）。
+pub(super) fn playback_pool_route(
+    query: &[(String, String)],
+    state: &HttpSharedState,
+) -> std::result::Result<String, AppError> {
+    let offset = parse_page_param(query_value(query, "offset"), "offset", 0)?;
+    let limit = parse_page_param(
+        query_value(query, "limit"),
+        "limit",
+        POOL_TRACKS_DEFAULT_LIMIT,
+    )?;
+    if limit == 0 {
+        return Err(bad_request("limit参数必须是1-500"));
+    }
+    let limit = limit.min(POOL_TRACKS_MAX_LIMIT);
+    let pool = state
+        .application
+        .queries
+        .playback_pool_snapshot()
+        .map_err(internal_error)?;
+    let total = pool.len();
+    let tracks: Vec<_> = pool.into_iter().rev().skip(offset).take(limit).collect();
+    serde_json::to_string(&json!({
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "tracks": tracks,
+    }))
+    .map_err(internal_error)
+}
+
 pub(super) fn playback_cache_tracks_route(
     query: &[(String, String)],
     state: &HttpSharedState,

@@ -1162,7 +1162,7 @@ input[type=range]::-moz-range-track {
   min-height: 48px;
 }
 
-.playback-cache-stats-panel, .playback-cache-tracks-panel, .playback-history-panel, .playback-queue-panel {
+.playback-cache-stats-panel, .playback-cache-tracks-panel, .playback-history-panel, .playback-pool-panel, .playback-queue-panel {
   padding: 0 var(--sp-2) var(--sp-3);
   border: 1px solid var(--sep-2);
   border-radius: var(--radius-m);
@@ -2987,7 +2987,7 @@ code, pre {
   min-height: 0;
 }
 
-.playback-history-panel, .playback-leaderboard-panel, .playback-cache-tracks-panel {
+.playback-history-panel, .playback-leaderboard-panel, .playback-cache-tracks-panel, .playback-pool-panel {
   break-inside: avoid;
 }
 

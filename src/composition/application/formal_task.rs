@@ -324,6 +324,10 @@ impl HttpQueryPort for FormalTaskClient {
         Ok(self.business.playback_queue_snapshot()?)
     }
 
+    fn playback_pool_snapshot(&self) -> Result<Vec<miliastra_playback::PlayableTrack>> {
+        Ok(self.business.playback_pool_snapshot()?)
+    }
+
     fn playback_state_snapshot(&self) -> Result<PlaybackRuntimeState> {
         Ok(self.business.playback_state_snapshot()?)
     }

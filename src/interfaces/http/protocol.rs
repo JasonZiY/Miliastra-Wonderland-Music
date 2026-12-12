@@ -396,6 +396,12 @@ const ROUTES: &[RouteSpec] = &[
         handler: playback_leaderboard_route,
     },
     RouteSpec {
+        path: "/playback/pool",
+        json: true,
+        mutating: false,
+        handler: playback_pool_route,
+    },
+    RouteSpec {
         path: "/playback/cache/tracks",
         json: true,
         mutating: false,
@@ -1616,6 +1622,7 @@ fn push_history(request: &Request, result: &str, ok: bool, state: &HttpSharedSta
                 | "/status"
                 | "/playback/insights"
                 | "/playback/leaderboard"
+                | "/playback/pool"
                 | "/playback/cache/tracks"
                 | "/player/login/status"
                 | "/screenshot"

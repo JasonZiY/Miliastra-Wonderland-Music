@@ -1217,6 +1217,7 @@ struct RecordingHttpState {
     decisions: Vec<(u64, DecisionAction)>,
     mutations: Vec<RecordedMutation>,
     queue: Vec<QueueItem>,
+    pool: Vec<miliastra_playback::PlayableTrack>,
     playback: PlaybackRuntimeState,
     hall: HallRuntimeState,
     leaderboard: Vec<SongRequestLeaderboardEntry>,
@@ -1247,6 +1248,7 @@ impl RecordingHttpState {
             decisions: Vec::new(),
             mutations: Vec::new(),
             queue: Vec::new(),
+            pool: Vec::new(),
             playback: PlaybackRuntimeState::default(),
             hall: HallRuntimeState::default(),
             leaderboard: Vec::new(),
@@ -1705,6 +1707,15 @@ impl HttpQueryPort for RecordingHttpPort {
             .lock()
             .map_err(|_| anyhow!("recording HTTP port lock poisoned"))?
             .queue
+            .clone())
+    }
+
+    fn playback_pool_snapshot(&self) -> Result<Vec<miliastra_playback::PlayableTrack>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("recording HTTP port lock poisoned"))?
+            .pool
             .clone())
     }
 
@@ -3601,6 +3612,77 @@ fn playback_leaderboard_requires_authentication_and_reports_query_failure() {
         500
     );
     server.shutdown().unwrap();
+}
+
+/// 播放池接口：最近入池的在前、分页、形状能原样回传给 `/player/play-track`。
+#[test]
+fn playback_pool_route_lists_newest_first_and_round_trips_to_play_track() {
+    let mut state = test_state();
+    let pool: Vec<miliastra_playback::PlayableTrack> = serde_json::from_value(json!([
+        {
+            "trackRef": { "key": { "provider": "qqmusic", "id": "oldest" } },
+            "metadata": { "title": "最早入池", "artists": ["歌手甲"] }
+        },
+        {
+            "trackRef": { "key": { "provider": "netease", "id": "1002" } },
+            "metadata": { "title": "中间入池", "artists": ["歌手乙", "歌手丙"], "durationMs": 180_000 }
+        },
+        {
+            "trackRef": { "key": { "provider": "qqmusic", "id": "newest" } },
+            "metadata": { "title": "最近入池", "artists": [], "album": "专辑" }
+        }
+    ]))
+    .expect("pool fixture");
+    state.recording.state.lock().unwrap().pool = pool.clone();
+    let server = start_test_http_server(&mut state, "");
+    let address = server.local_addr();
+
+    let response = http_get(address, "/playback/pool", None);
+    assert_eq!(response.status_line, "HTTP/1.1 200 OK");
+    let value: Value = serde_json::from_str(&response.body).expect("pool JSON");
+    assert_eq!(value["total"], 3);
+    assert_eq!(value["offset"], 0);
+    assert_eq!(value["limit"], 100);
+    let titles: Vec<_> = value["tracks"]
+        .as_array()
+        .expect("tracks array")
+        .iter()
+        .map(|track| track["metadata"]["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["最近入池", "中间入池", "最早入池"]);
+    assert_eq!(value["tracks"][1]["metadata"]["durationMs"], 180_000);
+
+    // 面板把条目原样回传给 play-track，反序列化后必须还是同一首。
+    let request: PlayTrackRequest =
+        serde_json::from_value(value["tracks"][1].clone()).expect("play-track payload");
+    assert_eq!(request.track_ref, pool[1].track_ref);
+    assert_eq!(request.metadata, pool[1].metadata);
+
+    // 分页在倒序之后切；越界页为空但 total 不变，面板据此退回最后一页。
+    let page = http_get(address, "/playback/pool?offset=1&limit=1", None);
+    let value: Value = serde_json::from_str(&page.body).unwrap();
+    assert_eq!(value["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(value["tracks"][0]["metadata"]["title"], "中间入池");
+    let beyond = http_get(address, "/playback/pool?offset=9", None);
+    let value: Value = serde_json::from_str(&beyond.body).unwrap();
+    assert_eq!(value["total"], 3);
+    assert_eq!(value["tracks"], json!([]));
+
+    // 上限收敛到 500；非法分页参数返回 400。
+    let clamped = http_get(address, "/playback/pool?limit=9999", None);
+    let value: Value = serde_json::from_str(&clamped.body).unwrap();
+    assert_eq!(value["limit"], 500);
+    for query in ["limit=0", "limit=abc", "offset=-1"] {
+        let invalid = http_get(address, &format!("/playback/pool?{query}"), None);
+        assert_eq!(
+            invalid.status_line, "HTTP/1.1 400 Bad Request",
+            "query={query}"
+        );
+    }
+
+    assert!(is_json_route("/playback/pool"));
+    assert!(!is_mutating_route("/playback/pool"));
+    server.shutdown().expect("shutdown HTTP server");
 }
 
 #[test]

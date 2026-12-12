@@ -36,6 +36,7 @@ export const MOCK_ROUTES = Object.freeze({
     '/player/account/status',
     '/playback/insights',
     '/playback/leaderboard',
+    '/playback/pool',
     '/playback/cache/tracks',
     '/playback/mode',
     '/ai/models',
@@ -219,6 +220,8 @@ export function mockResponse(pathOrUrl, method = 'GET', body) {
       return json(demo.playbackInsights())
     case '/playback/leaderboard':
       return json(demo.leaderboard())
+    case '/playback/pool':
+      return json(demo.playbackPool())
     case '/playback/cache/tracks':
       return json(demo.cachedTracks())
     case '/search/candidates':

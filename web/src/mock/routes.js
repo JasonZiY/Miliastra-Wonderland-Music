@@ -431,6 +431,30 @@ export function leaderboard() {
   }
 }
 
+/** GET /playback/pool —— routes/playback.rs 的 playback_pool_route（条目是 PlayableTrack）。 */
+export function playbackPool() {
+  return {
+    total: 3,
+    offset: 0,
+    limit: 100,
+    tracks: [
+      {
+        trackRef: { key: { provider: 'qqmusic', id: '0039MnYb0qxYhV' }, resolverLocator: 'qqmusic:v2:0039MnYb0qxYhV' },
+        metadata: { title: DEMO.title, artists: [DEMO.artist], album: DEMO.album, durationMs: 269000 },
+      },
+      // album / durationMs / resolverLocator 带 skip_serializing_if：没有值时键直接缺失。
+      {
+        trackRef: { key: { provider: 'netease', id: 'song-b' } },
+        metadata: { title: DEMO.other, artists: [DEMO.otherArtist] },
+      },
+      {
+        trackRef: { key: { provider: 'bilibili', id: 'BV1xx411c7mD' } },
+        metadata: { title: '一段标题特别长的现场录像，用来确认窄屏下歌名会换行而不是把右侧按钮挤出卡片', artists: [], durationMs: 3723000 },
+      },
+    ],
+  }
+}
+
 /** GET /playback/cache/tracks —— crates/miliastra-playback/src/cache/mod.rs 的 CachedTrackPage。 */
 export function cachedTracks() {
   return {

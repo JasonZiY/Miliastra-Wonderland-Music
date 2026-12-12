@@ -146,6 +146,35 @@
       </div>
     </section>
 
+    <section class="panel playback-pool-panel">
+      <div class="panel-head">
+        <h2>播放池</h2>
+        <small>{{ poolTotal }} 首</small>
+      </div>
+      <div class="panel-body">
+        <div class="config-field-hint">待播队列放完后，从这里随机抽歌续播。最近加入的排在前面。点「加入队列」会排进待播队列，近期放过的歌仍会被同歌去重规则跳过。</div>
+        <div class="cache-track-list playback-mac-cache-list">
+          <div v-for="track in poolTracks" :key="candidateIdentity(track)" class="cache-track-item">
+            <div class="playback-mac-list-main">
+              <b>{{ poolTitle(track) }}</b>
+              <span class="cache-track-source">{{ sourceLabel(track.trackRef?.key?.provider) }}</span>
+            </div>
+            <div class="controls playback-mac-track-actions playback-pool-actions">
+              <span class="playback-mac-count">{{ track.metadata?.durationMs ? timeText(track.metadata.durationMs / 1000) : '' }}</span>
+              <button class="btn small ghost" :disabled="busy" @click="enqueuePoolTrack(track)">加入队列</button>
+              <button class="btn small ghost" :disabled="busy" @click="deletePoolTrack(track)">删除</button>
+            </div>
+          </div>
+          <div v-if="!poolTracks.length" class="empty-hint">播放池是空的，歌曲成功播放后会自动加入</div>
+        </div>
+        <div v-if="poolTotal > poolLimit" class="controls">
+          <button class="btn ghost" :disabled="busy || poolOffset <= 0" @click="changePoolPage(-1)">上一页</button>
+          <span class="playback-mac-count">第 {{ poolOffset / poolLimit + 1 }} / {{ Math.ceil(poolTotal / poolLimit) }} 页</span>
+          <button class="btn ghost" :disabled="busy || poolOffset + poolLimit >= poolTotal" @click="changePoolPage(1)">下一页</button>
+        </div>
+      </div>
+    </section>
+
     <section class="panel playback-cache-stats-panel">
       <div class="panel-head">
         <h2>缓存统计</h2>
@@ -296,6 +325,10 @@ const cacheTotal = ref(0)
 const cacheOffset = ref(0)
 const cacheLimit = 100
 const cacheSort = ref('last_used:desc')
+const poolTracks = ref([])
+const poolTotal = ref(0)
+const poolOffset = ref(0)
+const poolLimit = 100
 const leaderboard = ref([])
 const leaderboardDays = ref(7)
 const lastUpdated = ref('')
@@ -380,6 +413,9 @@ function queueMeta(item) {
 function cacheTitle(track) {
   return [track.title, Array.isArray(track.artists) ? track.artists.join('/') : track.artists].filter(Boolean).join(' - ')
     || '未知缓存歌曲'
+}
+function poolTitle(track) {
+  return [track.metadata?.title, (track.metadata?.artists || []).join('/')].filter(Boolean).join(' - ') || '未知歌曲'
 }
 function historyTitle(item) {
   return [item.title, item.artist].filter(Boolean).join(' - ') || item.keyword || '未知歌曲'
@@ -496,6 +532,23 @@ async function loadCacheTracks() {
     report(error)
   }
 }
+async function loadPool() {
+  const offset = poolOffset.value
+  try {
+    const value = await getJson(`/playback/pool?offset=${offset}&limit=${poolLimit}`)
+    // 翻页期间到达的旧页响应直接丢弃，免得列表与页码对不上。
+    if (offset !== poolOffset.value) return
+    poolTotal.value = Number(value?.total || 0)
+    if (offset > 0 && offset >= poolTotal.value) {
+      // 删到当前页空了：退回最后一页。
+      poolOffset.value = Math.max(0, Math.ceil(poolTotal.value / poolLimit) - 1) * poolLimit
+      return loadPool()
+    }
+    poolTracks.value = Array.isArray(value?.tracks) ? value.tracks : []
+  } catch (error) {
+    report(error)
+  }
+}
 async function loadLeaderboard() {
   try {
     const suffix = leaderboardDays.value > 0 ? `?days=${encodeURIComponent(leaderboardDays.value)}` : ''
@@ -515,6 +568,7 @@ async function refreshAll() {
       loadInsights(),
       loadPlayMode(),
       loadCacheTracks(),
+      loadPool(),
     ])
   } finally {
     refreshing = false
@@ -711,6 +765,38 @@ function changeCachePage(direction) {
   cacheOffset.value = Math.max(0, cacheOffset.value + direction * cacheLimit)
   loadCacheTracks()
 }
+function changePoolPage(direction) {
+  poolOffset.value = Math.max(0, poolOffset.value + direction * poolLimit)
+  loadPool()
+}
+async function enqueuePoolTrack(track) {
+  if (busy.value || !track?.trackRef || !track?.metadata) return
+  setBusy(true)
+  try {
+    await requestJson('/player/play-track', { trackRef: track.trackRef, metadata: track.metadata })
+    actionText.value = `已加入队列：${poolTitle(track)}`
+    await loadQueue()
+  } catch (error) {
+    report(error)
+  } finally {
+    setBusy(false)
+  }
+}
+async function deletePoolTrack(track) {
+  const key = track?.trackRef?.key
+  if (busy.value || !key?.provider || !key?.id) return
+  if (!window.confirm(`从播放池删除「${poolTitle(track)}」？之后不再随机播到它，磁盘缓存也会一起删除；再次点播会重新加入。`)) return
+  setBusy(true)
+  try {
+    await requestJson(`/playback/song/delete?provider=${encodeURIComponent(key.provider)}&id=${encodeURIComponent(key.id)}`, {})
+    actionText.value = `已从播放池删除：${poolTitle(track)}`
+    await Promise.allSettled([loadPool(), loadCacheTracks()])
+  } catch (error) {
+    report(error)
+  } finally {
+    setBusy(false)
+  }
+}
 async function playCached(track) {
   if (busy.value || !track?.source || !track?.id) return
   setBusy(true)
@@ -747,7 +833,7 @@ async function cacheAction(path) {
   try {
     await requestJson(path, {})
     actionText.value = '缓存操作完成'
-    await Promise.allSettled([loadInsights(), loadCacheTracks()])
+    await Promise.allSettled([loadInsights(), loadCacheTracks(), loadPool()])
   } catch (error) {
     report(error)
   } finally {
@@ -902,6 +988,21 @@ onBeforeUnmount(() => {
   font-size: var(--fs-tiny);
   line-height: 1.5;
   word-break: break-word;
+}
+
+/* 播放池每行只有「歌名 + 两个按钮」，右列按内容收窄，让歌名吃满剩余宽度。 */
+.playback-pool-panel .cache-track-item {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.playback-pool-panel .playback-mac-cache-list {
+  margin-top: var(--sp-2);
+}
+
+.playback-pool-actions {
+  align-items: center;
+  flex-wrap: nowrap;
+  margin-top: 0;
 }
 
 @media (max-width: 900px) {

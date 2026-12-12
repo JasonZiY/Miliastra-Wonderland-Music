@@ -2076,7 +2076,7 @@
       "pub_items": 52
     },
     "src/composition/application/formal_task.rs": {
-      "lines": 1539,
+      "lines": 1543,
       "pub_items": 22
     },
     "src/composition/application/lifecycle.rs": {
@@ -2644,11 +2644,11 @@
       "pub_items": 3
     },
     "src/interfaces/http/ports.rs": {
-      "lines": 664,
+      "lines": 666,
       "pub_items": 25
     },
     "src/interfaces/http/protocol.rs": {
-      "lines": 2185,
+      "lines": 2192,
       "pub_items": 12
     },
     "src/interfaces/http/tools.rs": {
@@ -2684,8 +2684,8 @@
       "pub_items": 8
     },
     "src/interfaces/http/routes/playback.rs": {
-      "lines": 957,
-      "pub_items": 42
+      "lines": 997,
+      "pub_items": 43
     },
     "src/interfaces/http/routes/system.rs": {
       "lines": 682,

@@ -298,6 +298,21 @@ test('/playback/insights：cache 可为 null，但键必须存在', () => {
   assert.ok(page.tracks.some((track) => track.source === null))
 })
 
+test('/playback/pool：条目能原样回传给 /player/play-track', () => {
+  const page = getJson('/playback/pool')
+  assert.equal(page.total, page.tracks.length)
+  for (const track of page.tracks) {
+    // PlayTrackRequest 是 deny_unknown_fields：多一个键真实后端就会回 400。
+    assert.deepEqual(Object.keys(track).sort(), ['metadata', 'trackRef'])
+    assert.equal(typeof track.trackRef.key.provider, 'string')
+    assert.equal(typeof track.trackRef.key.id, 'string')
+    assert.equal(typeof track.metadata.title, 'string')
+    assert.ok(Array.isArray(track.metadata.artists))
+  }
+  // 时长缺失是真实分支：页面此时不显示时长。
+  assert.ok(page.tracks.some((track) => !('durationMs' in track.metadata)))
+})
+
 test('/player/providers：字段表是 BTreeMap<String,bool>，四个平台齐全', () => {
   const providers = getJson('/player/providers')
   assert.deepEqual(providers.map((item) => item.provider), ['qqmusic', 'netease', 'bilibili', 'kugou'])

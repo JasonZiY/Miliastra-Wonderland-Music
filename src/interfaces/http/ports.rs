@@ -5,8 +5,8 @@ use anyhow::Result;
 use image::DynamicImage;
 use miliastra_playback::{
     AudioCacheStats, AudioCacheTrackStatus, CacheTrackSortKey, CachedTrackPage, CredentialStatus,
-    KugouAccountStatus, KugouListenReport, LoginSession, ProviderAccountStatus, ProviderId,
-    TrackKey, TrackMetadata, TrackRef,
+    KugouAccountStatus, KugouListenReport, LoginSession, PlayableTrack, ProviderAccountStatus,
+    ProviderId, TrackKey, TrackMetadata, TrackRef,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -140,6 +140,8 @@ pub(crate) trait HttpQueryPort: Send + Sync {
     fn number_bomb_snapshot(&self) -> Result<NumberBombSnapshot>;
     fn diagnostic_task_snapshot(&self, id: u64) -> Result<Option<DiagnosticTaskSnapshot>>;
     fn playback_queue_snapshot(&self) -> Result<Vec<QueueItem>>;
+    /// 播放池全部歌曲，按入池先后排列（最早入池的在前）。
+    fn playback_pool_snapshot(&self) -> Result<Vec<PlayableTrack>>;
     fn playback_state_snapshot(&self) -> Result<PlaybackRuntimeState>;
     fn hall_state_snapshot(&self) -> Result<HallRuntimeState>;
     /// 成功播放的点歌人排行榜；`since_ms` 为 None 时统计全部历史。
