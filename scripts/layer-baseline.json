@@ -2716,7 +2716,7 @@
       "pub_items": 13
     },
     "src/observation/chat/freshness.rs": {
-      "lines": 644,
+      "lines": 870,
       "pub_items": 11
     },
     "src/observation/chat/passive.rs": {
@@ -2740,7 +2740,7 @@
       "pub_items": 20
     },
     "src/observation/chat/timeline.rs": {
-      "lines": 4746,
+      "lines": 4751,
       "pub_items": 51
     },
     "src/observation/chat/visual.rs": {

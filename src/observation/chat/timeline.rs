@@ -631,6 +631,7 @@ impl ChatTimeline {
                 let _ = freshness.observe(&FreshFrame {
                     trusted: true,
                     baseline: Some(BaselineKind::AppStart),
+                    append_only: false,
                     bubbles: &[],
                 });
                 state.chat_freshness.insert(chat, freshness);
@@ -2264,11 +2265,14 @@ impl Tracker {
         freshness: &mut SequenceFreshness,
         baseline: Option<BaselineKind>,
     ) -> Vec<ChatTimelineMessage> {
+        // 一级大厅是只读浮窗；二级面板能往上翻历史。
+        let append_only = matches!(chat, ChatIdentity::PrimaryHall);
         if input.is_empty() {
             // 空 OCR 帧可观测，但不构成底部追加证据，也不清除对齐基准。
             let _ = freshness.observe(&FreshFrame {
                 trusted: true,
                 baseline,
+                append_only,
                 bubbles: &[],
             });
             return Vec::new();
@@ -2276,6 +2280,7 @@ impl Tracker {
         let decision = freshness.observe(&FreshFrame {
             trusted: true,
             baseline,
+            append_only,
             bubbles: &input,
         });
         let mut current = Vec::with_capacity(input.len());

@@ -2,9 +2,12 @@
 //!
 //! 与 CommandLock 的区别：锁按“文本 + 绝对 y”记忆，无法区分“同一气泡滚动”与
 //! “新命令落在同一槽位”；本模块用整屏有序序列的**对角对齐**判定“相对上一帧新追加
-//! 在底部的是哪些”，并对视图不连续一律保守判旧。
+//! 在底部的是哪些”。
+//!
+//! 逐条对齐要求每一条旧气泡都认得出来，OCR 把其中一条读歪就会失败。失败后先按屏幕
+//! 位置对齐，再不行就拿最近看过的气泡比对；都说不清的才保守判旧。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::observation::chat::RecognizedChatMessage;
 use crate::text::{OCR_TRAILING_NOISE, normalize_chat_text};
@@ -14,6 +17,12 @@ const MIN_ANCHOR: usize = 1;
 const POS_TOL: i32 = 8;
 const EDIT_LIMIT: usize = 4;
 const EDIT_MAX_CHARS: usize = 96;
+/// 记住最近看过的多少条气泡。一屏最多五六条，这里约合最近七八屏。
+const RECENT_LIMIT: usize = 40;
+/// 至少这么长的气泡再次出现，才能证明它上方的内容更旧；「@确认」「哈哈」会反复发。
+const ORDER_EVIDENCE_CHARS: usize = 4;
+/// 按位置对齐时，一条认得准的旧气泡值多少分；像但不确定的值 1 分。
+const SAME_SCORE: i32 = 2;
 
 /// 基线的种类，决定首屏命令如何处理。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +72,9 @@ pub(crate) struct FreshFrame<'a> {
     pub(crate) trusted: bool,
     /// 仅在该帧是某个基线事件的第一帧时给出。
     pub(crate) baseline: Option<BaselineKind>,
+    /// 画面只会在底部追加、不会被人往上翻（一级大厅浮窗）。
+    /// 能翻页的聊天对不上时，没见过的气泡可能是更早的历史，不能当成新消息。
+    pub(crate) append_only: bool,
     /// 按 block.y 升序的全部气泡（含非命令气泡，它们是锚点）。
     pub(crate) bubbles: &'a [RecognizedChatMessage],
 }
@@ -113,6 +125,8 @@ pub(crate) struct SequenceFreshness {
     /// 聊天框曾不在画面上：重开后的第一帧内容由 `decide_reopened_screen` 判新旧。
     cold_absent: bool,
     prev: Vec<Snapshot>,
+    /// 最近看过的气泡，旧的在前：对不上前一屏时，用它拦住已经看过的旧命令。
+    recent: VecDeque<Snapshot>,
 }
 
 /// 聊天区不可见的性质。
@@ -164,6 +178,28 @@ impl SequenceFreshness {
     }
 
     pub(crate) fn observe(&mut self, frame: &FreshFrame<'_>) -> FrameDecision {
+        let decision = self.decide(frame);
+        if frame.trusted {
+            self.remember(frame.bubbles);
+        }
+        decision
+    }
+
+    fn remember(&mut self, bubbles: &[RecognizedChatMessage]) {
+        for bubble in bubbles {
+            let snapshot = Snapshot::of(bubble);
+            if normalize_chat_text(&snapshot.text).is_empty() {
+                continue;
+            }
+            self.recent
+                .retain(|seen| likeness(seen, &snapshot) != Likeness::Same);
+            self.recent.push_back(snapshot);
+        }
+        let excess = self.recent.len().saturating_sub(RECENT_LIMIT);
+        self.recent.drain(..excess);
+    }
+
+    fn decide(&mut self, frame: &FreshFrame<'_>) -> FrameDecision {
         let len = frame.bubbles.len();
         let all = |phase: ViewPhase, freshness: Freshness| FrameDecision {
             freshness: vec![freshness; len],
@@ -259,10 +295,23 @@ impl SequenceFreshness {
                 break;
             }
         }
-        let Some((k, delta)) = best else {
-            self.phase = ViewPhase::Discontinuity;
+        // 吻合的条数不多时可能只是碰巧：有人重复发同一句闲聊，上一屏末尾就会对上这一屏
+        // 开头，把整屏旧命令判新。按位置对齐的证据更多时以它为准。
+        let by_position = align_by_position(&self.prev, frame.bubbles)
+            .filter(|(score, _)| best.is_none_or(|(k, _)| *score > SAME_SCORE * k as i32));
+        let Some((k, delta)) = best.filter(|_| by_position.is_none()) else {
+            let decision = by_position
+                .map(|(_, decision)| decision)
+                .unwrap_or_else(|| {
+                    let mut decision = all(ViewPhase::Discontinuity, Freshness::Unknown);
+                    if frame.append_only {
+                        decision.freshness = unseen_at_bottom(&self.recent, frame.bubbles);
+                    }
+                    decision
+                });
+            self.phase = decision.phase;
             self.prev = frame.bubbles.iter().map(Snapshot::of).collect();
-            return all(ViewPhase::Discontinuity, Freshness::Unknown);
+            return decision;
         };
 
         let mut decision = FrameDecision {
@@ -281,6 +330,116 @@ impl SequenceFreshness {
         self.prev = frame.bubbles.iter().map(Snapshot::of).collect();
         decision
     }
+}
+
+/// 按屏幕位置对齐：整段聊天是刚性滚动的，认得出的旧气泡给出位移，
+/// 其余旧气泡该在哪里也就定了。位置对得上的旧气泡即使被读错也沿用原来的编号，
+/// 只有上一屏最后一条下方的气泡算新。
+///
+/// 必须有认得准的气泡作锚，并且对得上的多于对不上的：一屏乱码之后恢复正常时，
+/// 不能凭一条碰巧相同的气泡把整屏旧命令判新。返回得分与判定。
+fn align_by_position(
+    prev: &[Snapshot],
+    bubbles: &[RecognizedChatMessage],
+) -> Option<(i32, FrameDecision)> {
+    let current: Vec<Snapshot> = bubbles.iter().map(Snapshot::of).collect();
+    let (top, bottom) = (current.first()?.y, current.last()?.y);
+    let last = prev.last()?.y;
+    let mut best: Option<(i32, usize, i32, Vec<Option<usize>>)> = None;
+    for (anchor, bubble) in prev
+        .iter()
+        .flat_map(|old| current.iter().map(move |new| (old, new)))
+        .filter(|(old, new)| likeness(old, new) == Likeness::Same)
+    {
+        let delta = bubble.y - anchor.y;
+        let mut matched = vec![None; current.len()];
+        let mut score = 0;
+        for (index, old) in prev.iter().enumerate() {
+            let expected = old.y + delta;
+            match current
+                .iter()
+                .position(|new| (new.y - expected).abs() <= POS_TOL)
+            {
+                Some(at) => match likeness(old, &current[at]) {
+                    Likeness::Same => {
+                        score += SAME_SCORE;
+                        matched[at] = Some(index);
+                    }
+                    Likeness::Close => {
+                        score += 1;
+                        matched[at] = Some(index);
+                    }
+                    Likeness::Different => score -= SAME_SCORE,
+                },
+                // 已滚出顶部，或这一屏还没显示到它，都不说明对错。
+                None if expected < top || expected > bottom => {}
+                None => score -= 1,
+            }
+        }
+        let seen_end = current
+            .iter()
+            .position(|new| new.y > last + delta + POS_TOL)
+            .unwrap_or(current.len());
+        // 并列时取看过部分较短的，与 `overlap_end` 同一口径。
+        let better = best
+            .as_ref()
+            .is_none_or(|(top, end, ..)| (score, *end) > (*top, seen_end));
+        if score > 0 && better {
+            best = Some((score, seen_end, delta, matched));
+        }
+    }
+    let (score, seen_end, delta, matched) = best?;
+    let mut freshness = vec![Freshness::Seen; bubbles.len()];
+    mark_bottom_most_command_new(&bubbles[seen_end..], &mut freshness[seen_end..]);
+    // 该在屏上却没在原位的旧气泡，若在下方原样出现，多半是气泡还在滑入，不是又发了一遍。
+    for (index, new) in current.iter().enumerate().skip(seen_end) {
+        let moved = prev.iter().enumerate().any(|(at, old)| {
+            old.y + delta >= top
+                && !matched.contains(&Some(at))
+                && likeness(old, new) == Likeness::Same
+        });
+        if moved {
+            freshness[index] = Freshness::Seen;
+        }
+    }
+    let decision = FrameDecision {
+        freshness,
+        matched,
+        phase: ViewPhase::Streaming,
+        scroll_delta: Some(delta),
+    };
+    Some((score, decision))
+}
+
+/// 完全对不上前一屏时（两次扫描之间消息太多，旧的全被顶走）：最近没看过的算新。
+///
+/// 画面只在底部追加，所以看过的气泡上方都更旧，即使没认出来也不算新。
+fn unseen_at_bottom(
+    recent: &VecDeque<Snapshot>,
+    bubbles: &[RecognizedChatMessage],
+) -> Vec<Freshness> {
+    let seen: Vec<bool> = bubbles
+        .iter()
+        .map(|bubble| {
+            let snapshot = Snapshot::of(bubble);
+            recent
+                .iter()
+                .any(|old| likeness(old, &snapshot) != Likeness::Different)
+        })
+        .collect();
+    let length = |bubble: &RecognizedChatMessage| normalize_chat_text(&bubble.text).chars().count();
+    let start = (0..bubbles.len())
+        .rev()
+        .find(|&index| seen[index] && length(&bubbles[index]) >= ORDER_EVIDENCE_CHARS)
+        .map_or(0, |index| index + 1);
+    let mut freshness = vec![Freshness::Unknown; bubbles.len()];
+    mark_bottom_most_command_new(&bubbles[start..], &mut freshness[start..]);
+    for (index, slot) in freshness.iter_mut().enumerate() {
+        if seen[index] || length(&bubbles[index]) == 0 {
+            *slot = Freshness::Unknown;
+        }
+    }
+    freshness
 }
 
 /// 聊天框重新出现后的第一屏：哪些是新消息。
@@ -381,6 +540,69 @@ fn same_bubble(prev: &Snapshot, cur: &RecognizedChatMessage) -> bool {
     }
 }
 
+/// 两次识别有多像同一条气泡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Likeness {
+    /// 认得准，可以单独作为对齐的锚。
+    Same,
+    /// 像是同一条被读歪了或只露出一部分；只能佐证，不能作锚。
+    Close,
+    Different,
+}
+
+/// 比 `same_bubble` 宽：容许署名读歪，也容许开头的 `@` 被读成别的符号或漏掉。
+fn likeness(old: &Snapshot, new: &Snapshot) -> Likeness {
+    if old.message_type != new.message_type
+        || !sender_similar(old.sender.as_deref(), new.sender.as_deref())
+    {
+        return Likeness::Different;
+    }
+    let a = normalize_chat_text(&old.text);
+    let b = normalize_chat_text(&new.text);
+    if a.is_empty() || b.is_empty() {
+        return Likeness::Different;
+    }
+    let same = match (is_command_candidate(&a), is_command_candidate(&b)) {
+        (true, true) => command_text_equal(&a, &b),
+        (false, false) => text_similar(&a, &b),
+        (true, false) => equal_without_prefix(&a, &b),
+        (false, true) => equal_without_prefix(&b, &a),
+    };
+    if same {
+        return Likeness::Same;
+    }
+    let shorter = a.chars().count().min(b.chars().count());
+    // 命令短，容差更严：`@下一首` 与 `@上一首` 只差一个字，不是同一条。
+    let allowed = EDIT_LIMIT.min((shorter - 1) / 4);
+    if (shorter >= 2 && (a.contains(&b) || b.contains(&a)))
+        || (allowed > 0 && bounded_levenshtein(&a, &b, allowed))
+    {
+        Likeness::Close
+    } else {
+        Likeness::Different
+    }
+}
+
+/// `command` 去掉开头的符号后，是否就是 `other`（它可能整个漏掉符号，也可能读成别的字符）。
+fn equal_without_prefix(command: &str, other: &str) -> bool {
+    let without_first = |text: &str| text.chars().skip(1).collect::<String>();
+    let body = without_first(command);
+    body.chars().count() >= 2 && (body == other || body == without_first(other))
+}
+
+/// 署名是否可能是同一个人：缺失、多读或漏读边缘字符、长名字错一两个字都算。
+fn sender_similar(left: Option<&str>, right: Option<&str>) -> bool {
+    let a = normalize_chat_text(left.unwrap_or(""));
+    let b = normalize_chat_text(right.unwrap_or(""));
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    let shorter = a.chars().count().min(b.chars().count());
+    a.contains(&b)
+        || b.contains(&a)
+        || (shorter >= 3 && bounded_levenshtein(&a, &b, EDIT_LIMIT.min(shorter / 3)))
+}
+
 /// 命令候选的精确匹配：归一化（折全角、去空白）后去掉尾部 OCR 噪声，必须完全相等。
 fn command_text_equal(left: &str, right: &str) -> bool {
     let a = normalize_chat_text(left);
@@ -472,6 +694,7 @@ mod tests {
         state.observe(&FreshFrame {
             trusted: true,
             baseline,
+            append_only: false,
             bubbles: &bubbles,
         })
     }
@@ -499,6 +722,7 @@ mod tests {
         let _ = state.observe(&FreshFrame {
             trusted: true,
             baseline: Some(BaselineKind::AppStart),
+            append_only: false,
             bubbles: &seed,
         });
         let bubbles = vec![
@@ -512,6 +736,7 @@ mod tests {
         let d = state.observe(&FreshFrame {
             trusted: true,
             baseline: Some(BaselineKind::HallWorldSwitch),
+            append_only: false,
             bubbles: &bubbles,
         });
         assert_eq!(d.freshness[0], Freshness::Unknown, "粉色首屏必须无视");
@@ -624,6 +849,7 @@ mod tests {
         let decision = state.observe(&FreshFrame {
             trusted: false,
             baseline: None,
+            append_only: false,
             bubbles: &untrusted,
         });
         assert!(

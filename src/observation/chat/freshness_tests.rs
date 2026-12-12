@@ -61,6 +61,7 @@ fn observe(
     state.observe(&FreshFrame {
         trusted: true,
         baseline,
+        append_only: false,
         bubbles,
     })
 }
@@ -334,6 +335,7 @@ fn fuzz_run(seed: u64) -> Vec<DecisionTrace> {
                 let decision = state.observe(&FreshFrame {
                     trusted: false,
                     baseline: None,
+                    append_only: false,
                     bubbles: &bubbles,
                 });
                 assert!(
@@ -603,6 +605,7 @@ fn untrusted_frame_is_all_unknown_and_rebuilds_the_baseline() {
     let decision = state.observe(&FreshFrame {
         trusted: false,
         baseline: None,
+        append_only: false,
         bubbles: &bubbles,
     });
     assert!(
@@ -726,7 +729,7 @@ fn mid_list_small_ocr_revision_keeps_the_anchor() {
 }
 
 #[test]
-fn mid_list_large_ocr_revision_breaks_the_anchor() {
+fn mid_list_large_ocr_revision_marks_nothing_new() {
     let mut state = SequenceFreshness::default();
     let _ = observe_texts(
         &mut state,
@@ -734,14 +737,7 @@ fn mid_list_large_ocr_revision_breaks_the_anchor() {
         &["AAAA", "B", "C"],
     );
     let decision = observe_texts(&mut state, None, &["ZZZZ", "Bx", "Cx"]);
-    assert!(
-        decision
-            .freshness
-            .iter()
-            .all(|freshness| *freshness == Freshness::Unknown),
-        "large revision must fall back to Unknown: {:?}",
-        decision.freshness
-    );
+    assert_new_at(&decision, &[]);
 }
 
 #[test]
@@ -1167,4 +1163,227 @@ fn timeline_does_not_requeue_old_hall_commands_after_the_chat_box_returns() {
     ]));
     assert_eq!(pending(&appended), ["@下一首"]);
     assert!(appended.messages[3].is_new, "隐藏期间新发的命令必须交付");
+}
+
+// ---------------------------------------------------------------------------
+// 逐条对齐失败：个别旧气泡被读错、或旧气泡全被顶走时，新命令不得跟着被吞。
+//
+// 现场（2026-12-13 日志）：约两小时内 64 条玩家命令有 9 条只记了「未判为新增追加」。
+// ---------------------------------------------------------------------------
+
+/// 一级大厅浮窗的一条气泡：`(署名, 正文, y)`。
+fn hall(items: &[(&str, &str, i32)]) -> Vec<RecognizedChatMessage> {
+    items
+        .iter()
+        .map(|(sender, text, y)| bubble_at(0, *y, 400, 28, text, "blue", sender))
+        .collect()
+}
+
+fn observe_hall(state: &mut SequenceFreshness, items: &[(&str, &str, i32)]) -> FrameDecision {
+    state.observe(&FreshFrame {
+        trusted: true,
+        baseline: None,
+        append_only: true,
+        bubbles: &hall(items),
+    })
+}
+
+/// 依次看到 `seen` 里的每一屏，再看到 `last`。
+fn after_screens(seen: &[&[(&str, &str, i32)]], last: &[(&str, &str, i32)]) -> FrameDecision {
+    let mut state = SequenceFreshness::default();
+    for screen in seen {
+        observe_hall(&mut state, screen);
+    }
+    observe_hall(&mut state, last)
+}
+
+#[test]
+fn misread_prefix_of_an_old_message_does_not_swallow_the_new_command() {
+    // 03:02 现场：旧消息开头的 `@` 前一屏读成 `②`，同屏新来的点歌被一起判旧。
+    let decision = after_screens(
+        &[&[
+            ("甲", "让我想想点什么", 10),
+            ("乙", "②玩家丁今天有空一起玩吗", 60),
+        ]],
+        &[
+            ("甲", "让我想想点什么", 10),
+            ("乙", "@玩家丁今天有空一起玩吗", 60),
+            ("丙", "@点歌Alwaysonline", 110),
+        ],
+    );
+    assert_new_at(&decision, &[2]);
+    assert_eq!(decision.matched[1], Some(1), "读错的旧气泡要沿用原来的编号");
+}
+
+#[test]
+fn misread_command_or_sender_does_not_swallow_the_new_command() {
+    // 01:34 现场：旧点歌自己被读成两个样子。
+    let decision = after_screens(
+        &[&[("甲", "播放: 晴天", 10), ("乙", "@点歌凹BIGBANG", 60)]],
+        &[
+            ("甲", "播放: 晴天", 10),
+            ("乙", "@点歌BIGBANG", 60),
+            ("丙", "@点歌青花", 110),
+        ],
+    );
+    assert_new_at(&decision, &[2]);
+
+    let decision = after_screens(
+        &[&[("玩家甲_", "好听", 10)]],
+        &[("玩家甲", "好听", 10), ("乙", "@点歌青花", 60)],
+    );
+    assert_new_at(&decision, &[1]);
+}
+
+#[test]
+fn half_scrolled_top_message_does_not_swallow_the_new_command() {
+    let decision = after_screens(
+        &[&[
+            ("BOT", "播放: 晴天 - RyaVocal (0:00/4:30) 音量100", 10),
+            ("甲", "好听", 80),
+        ]],
+        &[
+            ("BOT", "00/4:30) 音量100", -30),
+            ("甲", "好听", 40),
+            ("乙", "@点歌青花", 90),
+        ],
+    );
+    assert_new_at(&decision, &[2]);
+}
+
+#[test]
+fn a_command_first_read_incomplete_keeps_its_identity() {
+    // 气泡刚滑入时只读到开头：补全后是同一条，由修订流程决定要不要重新交付。
+    let decision = after_screens(
+        &[&[("甲", "感觉不妙", 10), ("乙", "@点歌", 60)]],
+        &[("甲", "感觉不妙", 10), ("乙", "@点歌青花", 60)],
+    );
+    assert_new_at(&decision, &[]);
+    assert_eq!(decision.matched, vec![Some(0), Some(1)]);
+}
+
+#[test]
+fn hall_flooded_between_scans_delivers_every_new_command() {
+    let before: &[(&str, &str, i32)] = &[("甲", "哈哈", 10), ("乙", "六六六", 60)];
+    let after: &[(&str, &str, i32)] = &[
+        ("丁", "@点歌晴天", 10),
+        ("戊", "奶蛙在吗", 60),
+        ("己", "@下一首", 110),
+    ];
+    assert_new_at(&after_screens(&[before], after), &[0, 1, 2]);
+
+    // 能往上翻的聊天里，没见过的气泡可能是更早的历史，维持保守判旧。
+    let mut state = SequenceFreshness::default();
+    observe(&mut state, Some(BaselineKind::AppStart), &hall(before));
+    assert_new_at(&observe(&mut state, None, &hall(after)), &[]);
+}
+
+#[test]
+fn garbled_screen_does_not_redeliver_old_commands_once_it_clears() {
+    let screen: &[(&str, &str, i32)] = &[
+        ("甲", "@点歌痴人说梦", 10),
+        ("乙", "@下一首", 60),
+        ("BOT", "播放: 日冕", 110),
+    ];
+    let garbled: &[(&str, &str, i32)] = &[("", "#%", 10), ("", "&*", 60), ("", "一卜口", 110)];
+    assert_new_at(&after_screens(&[screen, garbled], screen), &[]);
+
+    // 乱码期间来的新命令仍要交付；看过的内容上方即使读歪了也不算新。
+    let mut returned = screen.to_vec();
+    returned[0].1 = "@点歌痢入锐梦";
+    returned.push(("丙", "@点歌青花", 160));
+    assert_new_at(&after_screens(&[screen, garbled], &returned), &[3]);
+}
+
+#[test]
+fn one_lucky_match_is_not_enough_to_call_a_screen_aligned() {
+    // 只有一条对得上、另外两条完全对不上：不能据此把下方的旧命令判新。
+    let screen: &[(&str, &str, i32)] = &[
+        ("甲", "@下一首", 10),
+        ("乙", "@点歌痴人说梦", 60),
+        ("丙", "@暂停", 110),
+    ];
+    let half: &[(&str, &str, i32)] = &[
+        ("甲", "@下一首", 10),
+        ("乙", "#%", 60),
+        ("丙", "一卜口", 110),
+    ];
+    assert_new_at(&after_screens(&[screen, half], screen), &[]);
+}
+
+#[test]
+fn a_bubble_still_sliding_in_is_not_sent_twice() {
+    let decision = after_screens(
+        &[&[("甲", "你好呀朋友们", 10), ("乙", "@下一首", 60)]],
+        &[("甲", "你好呀朋友们", 10), ("乙", "@下一首", 75)],
+    );
+    assert_new_at(&decision, &[]);
+}
+
+#[test]
+fn repeating_a_command_after_a_misread_screen_is_still_new() {
+    // 玩家见没反应又发一遍：对齐成立时，同文命令照样算新。
+    let decision = after_screens(
+        &[&[("甲", "②玩家丁在干嘛呢", 10), ("乙", "@点歌青花", 60)]],
+        &[
+            ("甲", "@玩家丁在干嘛呢", 10),
+            ("乙", "@点歌青花", 60),
+            ("乙", "@点歌青花", 110),
+        ],
+    );
+    assert_new_at(&decision, &[2]);
+}
+
+#[test]
+fn a_repeated_chat_line_does_not_realign_the_screen_and_rerun_old_commands() {
+    // 「大家晚上好」前后发了两遍，中间的点歌这次被读歪：若拿上一屏末尾那句去对这一屏
+    // 开头那句，点歌会被当成新消息再执行一遍。
+    let decision = after_screens(
+        &[&[
+            ("甲", "大家晚上好", 60),
+            ("乙", "好的呀", 110),
+            ("丙", "◎点歌客官不可以", 160),
+            ("甲", "大家晚上好", 210),
+        ]],
+        &[
+            ("甲", "大家晚上好", 10),
+            ("乙", "好的呀", 60),
+            ("丙", "@点歌客官不可以", 110),
+            ("甲", "大家晚上好", 160),
+            ("丁", "@下一首", 210),
+        ],
+    );
+    assert_new_at(&decision, &[4]);
+}
+
+#[test]
+fn similar_but_different_commands_are_not_confused() {
+    // `@上一首` 与 `@下一首`、`@3` 与 `@4` 只差一个字，不能当成同一条。
+    let before: &[(&str, &str, i32)] = &[("甲", "@下一首", 10), ("甲", "@3", 60)];
+    let after: &[(&str, &str, i32)] = &[("甲", "@上一首", 10), ("甲", "@4", 60)];
+    assert_new_at(&after_screens(&[before], after), &[0, 1]);
+}
+
+/// 走完整的时间线：消息太多顶走旧屏时，命令要进入待处理；画面恢复后不重复。
+#[test]
+fn timeline_queues_commands_that_arrive_with_a_flood_exactly_once() {
+    use super::{ChatIdentity, ChatTimeline};
+    use std::time::Instant;
+
+    let shared = ChatTimeline::new();
+    let show = |items: &[(&str, &str, i32)]| {
+        let snapshot = shared
+            .publish(Instant::now(), ChatIdentity::PrimaryHall, hall(items))
+            .unwrap();
+        snapshot
+            .messages
+            .iter()
+            .filter(|message| message.is_new)
+            .map(|message| message.text.clone())
+            .collect::<Vec<_>>()
+    };
+    show(&[("甲", "哈哈", 10), ("乙", "六六六", 60)]);
+    let flood: &[(&str, &str, i32)] = &[("丙", "@点歌青花", 10), ("丁", "@点歌再遇见", 60)];
+    assert_eq!(show(flood), ["@点歌青花", "@点歌再遇见"]);
+    assert!(show(flood).is_empty());
 }
