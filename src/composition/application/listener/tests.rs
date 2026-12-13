@@ -731,13 +731,32 @@ fn primary_listening_does_not_consume_secondary_hall_observations() {
         &SourceId::external("chatbridge"),
         Some(&ChatIdentity::SecondaryHall)
     ));
-    // 私聊与值守模式无关。
-    assert!(hall_consumes_scope(
+}
+
+/// 好友私聊在屏幕上也有两个桶：一级聊天框的粉字和二级的好友会话。
+///
+/// 现场（2026-12-12 日志）：一级值守收到 `@邀请` 后，机器人打开好友会话去点入厅，
+/// 会话里的旧 `@邀请` 又被当成新命令，一条接一条地执行。
+#[test]
+fn friend_commands_are_taken_from_one_screen_bucket_per_mode() {
+    let friend = ChatIdentity::Friend("玩家甲".into());
+    let scope = ChatScope::from_identity(&friend);
+    let consumes = |mode, source: &SourceId, chat| hall_consumes_scope(mode, &scope, source, chat);
+    assert!(!consumes(
         ChatListenerMode::Primary,
-        &ChatScope::private("Alice"),
-        &ocr,
-        Some(&ChatIdentity::Friend("Alice".into()))
+        &SourceId::ocr(),
+        Some(&friend)
     ));
+    // 二级值守看不到聊天框，好友命令只能从好友会话收。
+    assert!(consumes(
+        ChatListenerMode::Secondary,
+        &SourceId::ocr(),
+        Some(&friend)
+    ));
+    // 外部源没有屏幕，同一条消息只来一次，两种模式都收。
+    for mode in [ChatListenerMode::Primary, ChatListenerMode::Secondary] {
+        assert!(consumes(mode, &SourceId::external("chatbridge"), None));
+    }
 }
 
 #[test]
@@ -760,11 +779,10 @@ fn secondary_listening_does_not_consume_primary_hall_commands() {
 }
 
 #[test]
-fn hall_gate_leaves_friend_and_unknown_identities_untouched() {
-    // 好友未读、未知、公共频道与陌生人聊天都不是大厅，两种值守模式下语义都不变。
+fn hall_gate_leaves_unknown_identities_untouched() {
+    // 未知、公共频道与陌生人聊天都不是大厅，两种值守模式下语义都不变。
     for mode in [ChatListenerMode::Primary, ChatListenerMode::Secondary] {
         for chat in [
-            ChatIdentity::Friend("备注A".into()),
             ChatIdentity::Unknown,
             ChatIdentity::PublicChannel,
             ChatIdentity::StrangerMessages,

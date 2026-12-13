@@ -10,13 +10,14 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::observation::chat::RecognizedChatMessage;
-use crate::text::{OCR_TRAILING_NOISE, normalize_chat_text};
+use crate::text::{
+    OCR_TRAILING_NOISE, edit_distance_within, normalize_chat_text, sender_names_similar,
+};
 
 /// 锚点最少长度：低于此值认为对齐不成立，保守判旧。
 const MIN_ANCHOR: usize = 1;
 const POS_TOL: i32 = 8;
 const EDIT_LIMIT: usize = 4;
-const EDIT_MAX_CHARS: usize = 96;
 /// 记住最近看过的多少条气泡。一屏最多五六条，这里约合最近七八屏。
 const RECENT_LIMIT: usize = 40;
 /// 至少这么长的气泡再次出现，才能证明它上方的内容更旧；「@确认」「哈哈」会反复发。
@@ -208,7 +209,7 @@ impl SequenceFreshness {
             scroll_delta: None,
         };
 
-        // 0) 聊天框刚重新出现：与消失前的最后一屏比对，只交付其后追加的大厅消息；
+        // 0) 聊天框刚重新出现：与消失前的最后一屏比对，只交付其后追加的消息；
         //    过期的基线事件不得作用于这一帧。
         //
         //    但可信性判定必须最先执行：不可信帧不构成“内容真的出现了”的证据，
@@ -221,7 +222,7 @@ impl SequenceFreshness {
             }
             self.cold_absent = false;
             self.phase = ViewPhase::Streaming;
-            let freshness = decide_reopened_screen(&self.prev, frame.bubbles);
+            let freshness = decide_reopened_screen(&self.prev, frame.bubbles, frame.append_only);
             self.prev = frame.bubbles.iter().map(Snapshot::of).collect();
             self.initialized = true;
             // “可信后首次确认”才清不连续标记，与下面的常规分支保持一致。
@@ -444,28 +445,39 @@ fn unseen_at_bottom(
 
 /// 聊天框重新出现后的第一屏：哪些是新消息。
 ///
-/// - 与消失前的最后一屏有重叠：重叠及其上方的大厅消息都看过，只有下方追加的算新；
+/// - 与消失前的最后一屏有重叠：重叠及其上方都看过，只有下方追加的算新；
 /// - 有旧画面但毫无重叠：旧消息已全部滚走，整屏都是新的；
-/// - 从没见过这个聊天（进程刚启动）：无从比对，只认把聊天框顶出来的最后一条大厅消息，
-///   否则重启前执行过的命令会整批重跑。
+/// - 从没见过这个聊天（进程刚启动）：无从比对。一级大厅浮窗（`append_only`）是被最新
+///   一条消息顶出来的，只认最下面那条；别的聊天区每种颜色只认最后一条。否则重启前
+///   执行过的命令会整批重跑：好友连发的几条 `@邀请` 曾因此在重启后挨个再跑一遍。
 ///
-/// 只约束大厅（blue）。好友面板重开时常只渲染最新一条，文本相同也可能是新发的，
-/// 按“看过”处理会吞掉命令，因此粉色维持“同键最靠下的算新”。
-fn decide_reopened_screen(prev: &[Snapshot], bubbles: &[RecognizedChatMessage]) -> Vec<Freshness> {
+/// 好友消息（pink）有一个例外：屏上只剩一条、又与上一屏末尾相同时仍算新。好友会话重开
+/// 时常只渲染最新一条，文本相同也可能是新发的，按“看过”处理会吞掉命令；真执行过的由
+/// 命令锁拦下。
+fn decide_reopened_screen(
+    prev: &[Snapshot],
+    bubbles: &[RecognizedChatMessage],
+    append_only: bool,
+) -> Vec<Freshness> {
     let mut freshness = vec![Freshness::Seen; bubbles.len()];
     mark_bottom_most_command_new(bubbles, &mut freshness);
-    let seen_end = if prev.is_empty() {
-        bubbles
-            .iter()
-            .rposition(|bubble| bubble.message_type == "blue")
-            .unwrap_or(0)
-    } else {
-        overlap_end(prev, bubbles).unwrap_or(0)
-    };
-    for (slot, bubble) in freshness.iter_mut().zip(bubbles).take(seen_end) {
-        if bubble.message_type == "blue" {
-            *slot = Freshness::Seen;
+    if prev.is_empty() {
+        for (index, bubble) in bubbles.iter().enumerate() {
+            // 黄字是系统提示，不算把聊天框顶出来的那条。
+            let superseded = bubbles[index + 1..].iter().any(|later| {
+                later.message_type == bubble.message_type
+                    || (append_only && later.message_type != "yellow")
+            });
+            if superseded {
+                freshness[index] = Freshness::Seen;
+            }
         }
+        return freshness;
+    }
+    let repeated_alone = bubbles.len() == 1 && bubbles[0].message_type == "pink";
+    let seen_end = overlap_end(prev, bubbles).unwrap_or(0);
+    if !repeated_alone {
+        freshness[..seen_end].fill(Freshness::Seen);
     }
     freshness
 }
@@ -553,7 +565,7 @@ enum Likeness {
 /// 比 `same_bubble` 宽：容许署名读歪，也容许开头的 `@` 被读成别的符号或漏掉。
 fn likeness(old: &Snapshot, new: &Snapshot) -> Likeness {
     if old.message_type != new.message_type
-        || !sender_similar(old.sender.as_deref(), new.sender.as_deref())
+        || !sender_names_similar(old.sender.as_deref(), new.sender.as_deref())
     {
         return Likeness::Different;
     }
@@ -575,7 +587,7 @@ fn likeness(old: &Snapshot, new: &Snapshot) -> Likeness {
     // 命令短，容差更严：`@下一首` 与 `@上一首` 只差一个字，不是同一条。
     let allowed = EDIT_LIMIT.min((shorter - 1) / 4);
     if (shorter >= 2 && (a.contains(&b) || b.contains(&a)))
-        || (allowed > 0 && bounded_levenshtein(&a, &b, allowed))
+        || (allowed > 0 && edit_distance_within(&a, &b, allowed))
     {
         Likeness::Close
     } else {
@@ -588,19 +600,6 @@ fn equal_without_prefix(command: &str, other: &str) -> bool {
     let without_first = |text: &str| text.chars().skip(1).collect::<String>();
     let body = without_first(command);
     body.chars().count() >= 2 && (body == other || body == without_first(other))
-}
-
-/// 署名是否可能是同一个人：缺失、多读或漏读边缘字符、长名字错一两个字都算。
-fn sender_similar(left: Option<&str>, right: Option<&str>) -> bool {
-    let a = normalize_chat_text(left.unwrap_or(""));
-    let b = normalize_chat_text(right.unwrap_or(""));
-    if a.is_empty() || b.is_empty() || a == b {
-        return true;
-    }
-    let shorter = a.chars().count().min(b.chars().count());
-    a.contains(&b)
-        || b.contains(&a)
-        || (shorter >= 3 && bounded_levenshtein(&a, &b, EDIT_LIMIT.min(shorter / 3)))
 }
 
 /// 命令候选的精确匹配：归一化（折全角、去空白）后去掉尾部 OCR 噪声，必须完全相等。
@@ -630,31 +629,7 @@ fn text_similar(left: &str, right: &str) -> bool {
     // 编辑距离上限按较短文本长度缩放：短文本必须几乎完全一致，否则 `A` 与 `B`
     // 会因距离 1 被当成同一气泡，锚点会把新增行一并吞入。
     let allowed = EDIT_LIMIT.min(ta.chars().count().min(tb.chars().count()) / 3);
-    allowed > 0 && bounded_levenshtein(&ta, &tb, allowed)
-}
-
-fn bounded_levenshtein(a: &str, b: &str, limit: usize) -> bool {
-    let a: Vec<char> = a.chars().take(EDIT_MAX_CHARS).collect();
-    let b: Vec<char> = b.chars().take(EDIT_MAX_CHARS).collect();
-    if a.len().abs_diff(b.len()) > limit {
-        return false;
-    }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0usize; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
-        cur[0] = i + 1;
-        let mut row_min = cur[0];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
-            row_min = row_min.min(cur[j + 1]);
-        }
-        if row_min > limit {
-            return false;
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b.len()] <= limit
+    allowed > 0 && edit_distance_within(ta, tb, allowed)
 }
 
 /// 首字符是否为 @/#（全角亦可）。

@@ -11,8 +11,9 @@
 //!    不写锁；写锁用的文本与锚点必须来自被派发消息自身，绝不回头查当前画面。
 //! 3. **ChatTimeline 单锁**：所有观察状态都经 `self.ui.chat_timeline` 的既有方法
 //!    访问，本文件不另存一份，避免出现第二个真相。
-//! 4. **消费门控看范围不看屏幕桶**：`hall_consumes_scope` 只按 [`ChatScope`] 判定，
-//!    屏幕分桶键（[`ChatIdentity`]）只用于跨帧去重分桶。
+//! 4. **消费门控看范围，屏幕桶只用来二选一**：消息属于哪里由 [`ChatScope`] 决定；
+//!    屏幕分桶键（[`ChatIdentity`]）只用于跨帧去重，以及同一条消息在一级、二级界面
+//!    各出现一次时按值守模式只收一处（见 [`hall_consumes_scope`]）。
 
 use super::super::secondary_chat::SecondaryObservationOutcome;
 use super::super::*;
@@ -249,15 +250,15 @@ pub(in crate::composition::application) fn chat_listener_mode_dispatch(
     Some(command)
 }
 
-/// 大厅归属闸门：一级值守只消费主大厅，二级值守只消费二级大厅。
+/// 大厅归属闸门：一级值守只收一级聊天框，二级值守只收二级界面。
 ///
 /// 消费门控：这条消息该不该由当前值守模式处理。
 ///
-/// **只看消息范围（`ChatScope`），不看屏幕分桶键（`ChatIdentity`）。**
+/// **消息属于哪里只看范围（`ChatScope`）；屏幕桶（`ChatIdentity`）只决定该收哪一处。**
 ///
 /// 这道闸门存在的理由：一级区与二级区可能是同一个大厅，共享观察里的跨帧去重
 /// 结构（`command_locks`、气泡键、业务认领）都按 `ChatIdentity` 分桶，
-/// 两个桶互不相识，同一条大厅消息会被各派发一次。互斥成立在消费处。
+/// 两个桶互不相识，同一条消息会被各派发一次（好友私聊也是）。互斥成立在消费处。
 ///
 /// 但「同屏去重」与「消息属于哪个容器」是两件事：
 ///
@@ -274,8 +275,13 @@ pub(in crate::composition::application) fn hall_consumes_scope(
     chat: Option<&ChatIdentity>,
 ) -> bool {
     if !scope.is_hall() {
-        // 私聊与大厅无关，不受值守模式约束。
-        return true;
+        // 好友私聊同样有两个屏幕桶：一级聊天框里的粉字，和二级界面的好友会话。
+        // 一级值守从聊天框收好友命令；机器人自己打开好友会话（邀请、私聊投递）时，
+        // 同一条命令会在那里再出现一次，两边都收就会执行两遍。
+        let seen_in_chat_box = mode == ChatListenerMode::Primary
+            && source.is_ocr()
+            && matches!(chat, Some(ChatIdentity::Friend(_)));
+        return !seen_in_chat_box;
     }
     // 屏幕互斥只对屏幕来源成立。
     //

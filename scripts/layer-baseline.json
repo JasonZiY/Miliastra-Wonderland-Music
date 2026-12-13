@@ -2124,7 +2124,7 @@
       "pub_items": 13
     },
     "src/composition/application/listener/chat_routing.rs": {
-      "lines": 1926,
+      "lines": 1932,
       "pub_items": 37
     },
     "src/composition/application/listener/display.rs": {
@@ -2716,7 +2716,7 @@
       "pub_items": 13
     },
     "src/observation/chat/freshness.rs": {
-      "lines": 870,
+      "lines": 845,
       "pub_items": 11
     },
     "src/observation/chat/passive.rs": {
@@ -2876,8 +2876,8 @@
       "pub_items": 24
     },
     "src/text/mod.rs": {
-      "lines": 667,
-      "pub_items": 17
+      "lines": 706,
+      "pub_items": 19
     },
     "src/ui/atoms.rs": {
       "lines": 327,

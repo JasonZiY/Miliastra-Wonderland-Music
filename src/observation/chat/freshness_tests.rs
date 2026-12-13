@@ -1114,9 +1114,71 @@ fn repeated_long_absences_keep_the_last_seen_screen() {
     }
 }
 
+/// 一级聊天框里的几条消息，自上而下：`(颜色, 正文)`。
+fn chat_box(items: &[(&str, &str)]) -> Vec<RecognizedChatMessage> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(row, (kind, text))| bubble(row as i32 * ROW, text, kind))
+        .collect()
+}
+
+fn observe_box(state: &mut SequenceFreshness, items: &[(&str, &str)]) -> FrameDecision {
+    state.observe(&FreshFrame {
+        trusted: true,
+        baseline: None,
+        append_only: true,
+        bubbles: &chat_box(items),
+    })
+}
+
+#[test]
+fn first_chat_box_after_a_restart_delivers_only_the_message_that_opened_it() {
+    // 22:57 现场：重启后好友新发一条 `@邀请39`，聊天框带出前面四条旧邀请，五条全被执行。
+    let invites = ["@邀请2", "@邀请1", "@邀请3", "@邀请28", "@邀请39"].map(|text| ("pink", text));
+    for (screen, newest) in [
+        (&invites[..], 4),
+        // 最新的是大厅消息时，上方的好友命令同样是旧的；反过来也一样。
+        (&[("pink", "@邀请1"), ("blue", "大家好")][..], 1),
+        (&[("blue", "@下一首"), ("pink", "@邀请1")][..], 1),
+        // 黄字系统提示不产生命令，不能挡住它上面的最新一条。
+        (
+            &[("pink", "@邀请1"), ("pink", "@邀请2"), ("yellow", "提示")][..],
+            1,
+        ),
+    ] {
+        let mut state = SequenceFreshness::default();
+        state.mark_view_absent(super::ViewAbsence::Long);
+        let decision = observe_box(&mut state, screen);
+        let commands: Vec<usize> = new_indices(&decision)
+            .into_iter()
+            .filter(|index| screen[*index].0 != "yellow")
+            .collect();
+        assert_eq!(commands, [newest], "{screen:?}");
+    }
+}
+
+#[test]
+fn reopened_chat_box_delivers_only_friend_commands_sent_while_hidden() {
+    let mut state = SequenceFreshness::default();
+    let before = [("pink", "@邀请1"), ("blue", "大家好"), ("pink", "@邀请2")];
+    observe_box(&mut state, &before);
+    state.mark_view_absent(super::ViewAbsence::Long);
+    assert_new_at(&observe_box(&mut state, &before), &[]);
+
+    state.mark_view_absent(super::ViewAbsence::Long);
+    let after = [
+        ("blue", "大家好"),
+        ("pink", "@邀请2"),
+        ("pink", "@下一首"),
+        ("pink", "@邀请2"),
+    ];
+    assert_new_at(&observe_box(&mut state, &after), &[2, 3]);
+}
+
 #[test]
 fn reopened_friend_chat_still_delivers_a_repeated_command() {
-    // 好友面板重开时常只渲染最新一条：文本相同也可能是新发的，粉色维持原有行为。
+    // 好友会话重开时常只渲染最新一条：文本相同也可能是新发的，宁可交付。
     let mut state = SequenceFreshness::default();
     let command = [bubble(0, "#手牌", "pink")];
     observe(&mut state, Some(BaselineKind::AppStart), &command);
@@ -1163,6 +1225,47 @@ fn timeline_does_not_requeue_old_hall_commands_after_the_chat_box_returns() {
     ]));
     assert_eq!(pending(&appended), ["@下一首"]);
     assert!(appended.messages[3].is_new, "隐藏期间新发的命令必须交付");
+}
+
+/// 好友会话被资料卡反复遮住、又反复重现时，会话里的旧命令不得再次进入待处理。
+///
+/// 现场（2026-12-12 日志）：机器人点好友头像去入厅，会话先只画出最后一条、再完整重现，
+/// 屏上的旧 `@邀请` 每重现一次就整批判新一次。
+#[test]
+fn timeline_does_not_requeue_old_friend_commands_while_the_panel_flickers() {
+    use super::{ChatIdentity, ChatTimeline};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let shared = ChatTimeline::new();
+    let friend = ChatIdentity::Friend(Arc::from("玩家甲"));
+    // 会话消失一次再出现，返回被当成新命令的内容。
+    let reappear = |bubbles: &[RecognizedChatMessage]| -> Vec<String> {
+        shared
+            .publish_no_chat(Instant::now(), "profile card", super::ViewAbsence::Long)
+            .unwrap();
+        let snapshot = shared
+            .publish(Instant::now(), friend.clone(), bubbles.to_vec())
+            .unwrap();
+        let pending = |id| shared.is_business_pending(id).unwrap();
+        let fresh = snapshot.messages.iter().filter(|row| pending(&row.id));
+        fresh.map(|row| row.text.clone()).collect()
+    };
+    let all: Vec<RecognizedChatMessage> = ["@邀请1", "@邀请2", "@邀请28", "@邀请39"]
+        .iter()
+        .enumerate()
+        .map(|(row, text)| bubble(row as i32 * 100, text, "pink"))
+        .collect();
+
+    assert_eq!(reappear(&all), ["@邀请39"], "进程第一次看到：只认最后一条");
+    for _ in 0..2 {
+        // 只画出一条时分不清是不是重发，照常交付；真执行过的由命令锁和邀请去重拦下。
+        assert_eq!(reappear(&all[3..]), ["@邀请39"]);
+        assert!(reappear(&all).is_empty(), "完整重现时一条都不该重来");
+    }
+    let mut appended = all.clone();
+    appended.push(bubble(400, "@邀请40", "pink"));
+    assert_eq!(reappear(&appended), ["@邀请40"], "真正新发的仍要交付");
 }
 
 // ---------------------------------------------------------------------------

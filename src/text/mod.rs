@@ -55,6 +55,45 @@ pub(crate) fn normalize_comparison_text(text: &str) -> String {
         .collect()
 }
 
+/// 两段文本的编辑距离是否不超过 `limit`；只看各自前 96 个字符。
+pub(crate) fn edit_distance_within(a: &str, b: &str, limit: usize) -> bool {
+    const MAX_CHARS: usize = 96;
+    let a: Vec<char> = a.chars().take(MAX_CHARS).collect();
+    let b: Vec<char> = b.chars().take(MAX_CHARS).collect();
+    if a.len().abs_diff(b.len()) > limit {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        let mut row_min = cur[0];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(cur[j + 1]);
+        }
+        if row_min > limit {
+            return false;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()] <= limit
+}
+
+/// 两次识别出的署名是否可能是同一个人：缺失、多读或漏读边缘字符、长名字错一两个字都算。
+pub(crate) fn sender_names_similar(left: Option<&str>, right: Option<&str>) -> bool {
+    let a = normalize_chat_text(left.unwrap_or(""));
+    let b = normalize_chat_text(right.unwrap_or(""));
+    if a.is_empty() || b.is_empty() || a == b {
+        return true;
+    }
+    let shorter = a.chars().count().min(b.chars().count());
+    a.contains(&b)
+        || b.contains(&a)
+        || (shorter >= 3 && edit_distance_within(&a, &b, 4.min(shorter / 3)))
+}
+
 /// 从模型回复里取出 JSON 对象文本。
 ///
 /// 模型常把 JSON 裹在说明文字里，也常输出「好的 } 我无法处理 {」这类畸形文本：
