@@ -1292,6 +1292,11 @@ impl HallMaintenancePort for AppServicesPort<'_> {
             })
             .map_err(anyhow::Error::from)
     }
+
+    fn can_speak(&mut self) -> Result<bool> {
+        // 找不到游戏窗口时照常去发，让真正的原因报出来。
+        Ok(self.ui.game_ui.window_foreground().unwrap_or(true))
+    }
 }
 
 #[cfg(test)]

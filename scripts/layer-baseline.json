@@ -2056,7 +2056,7 @@
       "pub_items": 2
     },
     "src/composition/application/commands.rs": {
-      "lines": 1592,
+      "lines": 1597,
       "pub_items": 11
     },
     "src/composition/application/custom_workflow.rs": {
@@ -2132,7 +2132,7 @@
       "pub_items": 22
     },
     "src/composition/application/listener/loop_driver.rs": {
-      "lines": 1741,
+      "lines": 1747,
       "pub_items": 27
     },
     "src/composition/application/listener/mod.rs": {
@@ -2140,8 +2140,8 @@
       "pub_items": 2
     },
     "src/composition/application/listener/recovery_guard.rs": {
-      "lines": 522,
-      "pub_items": 27
+      "lines": 556,
+      "pub_items": 29
     },
     "src/config/ai.rs": {
       "lines": 3613,
@@ -2340,7 +2340,7 @@
       "pub_items": 11
     },
     "src/features/hall.rs": {
-      "lines": 1150,
+      "lines": 1179,
       "pub_items": 28
     },
     "src/features/identity.rs": {

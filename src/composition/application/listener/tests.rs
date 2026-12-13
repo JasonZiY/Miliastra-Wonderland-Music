@@ -233,7 +233,8 @@ use super::recovery_guard::{
     CHAT_LISTENER_UNRESOLVED_UI_GRACE, CONFIG_RELOAD_UI_FALLBACK_GRACE, ListenerReadyEvidence,
     listener_mode_matches_ui, listener_ready_after_recheck, primary_rescan_can_publish,
     replacement_ready_allowed, replacement_startup_fallback_due, replacement_startup_retry_due,
-    scan_frame_is_fresh, secondary_hall_recovery_allowed, unresolved_ui_recovery_due,
+    scan_frame_is_fresh, secondary_hall_recovery_allowed, settle_hall_warning,
+    unresolved_ui_recovery_due,
 };
 use crate::geometry::Rect;
 use crate::observation::chat::{
@@ -799,6 +800,22 @@ fn hall_gate_leaves_unknown_identities_untouched() {
             );
         }
     }
+}
+
+/// 现场（2026-12-12 日志）：大厅剩 1 分钟时游戏不在前台，提醒发不出去，错误一路冒到
+/// 扫描循环外，整个程序退出又被拉起，37 秒内重启了 4 次。
+#[test]
+fn a_failed_hall_warning_is_retried_later_instead_of_ending_the_scan_loop() {
+    let now = Instant::now();
+    let mut retry_after = now;
+    let failed = Err(anyhow::anyhow!("当前前台窗口不是目标游戏进程"));
+    assert!(!settle_hall_warning(failed, &mut retry_after, now));
+    assert!(retry_after > now, "失败后要隔一会儿再试，不能每轮都撞一次");
+
+    let mut untouched = now;
+    assert!(settle_hall_warning(Ok(true), &mut untouched, now));
+    assert!(!settle_hall_warning(Ok(false), &mut untouched, now));
+    assert_eq!(untouched, now);
 }
 
 #[test]

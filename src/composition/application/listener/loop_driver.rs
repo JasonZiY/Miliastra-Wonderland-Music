@@ -153,7 +153,12 @@ impl AppServices {
                 .flat_map(|reply| self.render_playlist_reply(reply))
                 .collect();
             let messages = rendered.iter().map(String::as_str).collect::<Vec<_>>();
-            self.reply_batch(&messages, 0)?;
+            // 导入本身已经完成，只是结果没能播报；不能因此让扫描循环退出。
+            if let Err(error) = self.reply_batch(&messages, 0) {
+                log::error!(
+                    "歌单导入结果播报失败（步骤：把导入结果发到大厅），导入本身不受影响，本条不再补发：{error:#}"
+                );
+            }
         }
         Ok(())
     }
@@ -657,6 +662,7 @@ impl AppServices {
         let mut hall_expiry_pause_applied = false;
         let mut hall_expiry_notice_sent = false;
         let mut hall_expiry_check_after = Instant::now();
+        let mut hall_warning_retry_after = Instant::now();
         let mut shared_backlog = std::collections::VecDeque::new();
         // 配置空闲重载的检查节流时钟：属于本循环的进度状态，不放共享服务。
         let mut reload_check_after = Instant::now();
@@ -1365,7 +1371,7 @@ impl AppServices {
             // secondary_hall_visible 才为真——两者都代表"现在能往大厅说话"。
             if (primary_visible || secondary_hall_visible)
                 && self.business.task_engine.is_idle()?
-                && self.maybe_warn_hall_expiring()?
+                && self.poll_hall_expiring_warning(&mut hall_warning_retry_after)
             {
                 suppress_change_until = Instant::now()
                     + Duration::from_millis(live_config.timing.command.post_settle_ms);

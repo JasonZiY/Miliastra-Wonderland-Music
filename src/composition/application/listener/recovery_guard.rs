@@ -52,6 +52,11 @@ pub(in crate::composition::application) const AUTO_GAME_RESTART_COOLDOWN: Durati
 pub(in crate::composition::application) const BRIDGE_RELAUNCH_TIMEOUT: Duration =
     Duration::from_secs(120);
 
+/// 大厅到期提醒发送失败后隔多久再试。
+///
+/// 失败可能只是没能确认，话其实已经发出去了；隔得太短会在大厅里反复刷同一句。
+const HALL_WARNING_RETRY: Duration = Duration::from_secs(30);
+
 /// 该告警这次是否应当真的写 warn。
 ///
 /// `slot` 为「上次真正告警的时刻」；为 None 或已过窗口则返回 true 并就地更新。
@@ -519,4 +524,33 @@ impl AppServices {
         };
         *check_after = Instant::now() + retry_delay;
     }
+
+    /// 大厅快到期时在大厅提醒一次；返回这一轮是否真的发出去了。
+    pub(in crate::composition::application) fn poll_hall_expiring_warning(
+        &self,
+        retry_after: &mut Instant,
+    ) -> bool {
+        let now = Instant::now();
+        now >= *retry_after
+            && settle_hall_warning(self.maybe_warn_hall_expiring(), retry_after, now)
+    }
+}
+
+/// 到期提醒发不出去只记日志、稍后再试，绝不把错误抛给扫描循环。
+///
+/// 循环一退出整个进程就跟着退出，被看门狗拉起后又卡在同一句提醒上，一直重启到玩家切回
+/// 游戏为止（2026-12-12 现场：37 秒内重启 4 次，每次重启都会重新判断屏上旧命令的新旧）。
+pub(in crate::composition::application) fn settle_hall_warning(
+    result: Result<bool>,
+    retry_after: &mut Instant,
+    now: Instant,
+) -> bool {
+    result.unwrap_or_else(|error| {
+        log::warn!(
+            "大厅到期提醒没有发出去，{} 秒后再试，值守照常继续：{error:#}",
+            HALL_WARNING_RETRY.as_secs()
+        );
+        *retry_after = now + HALL_WARNING_RETRY;
+        false
+    })
 }

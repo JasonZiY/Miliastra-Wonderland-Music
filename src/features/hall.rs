@@ -214,6 +214,11 @@ pub(crate) trait HallMaintenancePort {
     }
 
     fn mark_hall_expiring_warning_sent(&mut self) -> Result<()>;
+
+    /// 现在能不能在大厅发话（游戏窗口在前台）。
+    fn can_speak(&mut self) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -231,6 +236,10 @@ impl HallApplication {
             return Ok(false);
         };
         if minutes > HALL_EXPIRING_WARNING_MINUTES {
+            return Ok(false);
+        }
+        // 游戏不在前台时说不了话：先不提醒，等切回游戏再说。
+        if !port.can_speak()? {
             return Ok(false);
         }
         // minutes == 0 与 minutes > 0 是两条不同语义的文案：合成一条带可选后缀的
@@ -488,6 +497,7 @@ mod tests {
 
     struct MaintenancePort {
         idle: bool,
+        can_speak: bool,
         warning_sent: bool,
         remaining_minutes: Option<u32>,
         replies: Vec<String>,
@@ -516,11 +526,16 @@ mod tests {
             self.marked = true;
             Ok(())
         }
+
+        fn can_speak(&mut self) -> Result<bool> {
+            Ok(self.can_speak)
+        }
     }
 
     fn maintenance_port(minutes: Option<u32>) -> MaintenancePort {
         MaintenancePort {
             idle: true,
+            can_speak: true,
             warning_sent: false,
             remaining_minutes: minutes,
             replies: Vec::new(),
@@ -733,6 +748,20 @@ mod tests {
         assert!(!warned);
         assert!(port.replies.is_empty());
         assert!(!port.marked);
+    }
+
+    /// 游戏不在前台时发不了话：先不提醒也不算提醒过，切回游戏后补上。
+    #[test]
+    fn hall_expiry_warning_waits_until_the_game_window_is_in_front() {
+        let mut port = maintenance_port(Some(1));
+        port.can_speak = false;
+        assert!(!HallApplication.maybe_warn_expiring(&mut port).unwrap());
+        assert!(port.replies.is_empty());
+        assert!(!port.marked);
+
+        port.can_speak = true;
+        assert!(HallApplication.maybe_warn_expiring(&mut port).unwrap());
+        assert_eq!(port.replies, ["大厅即将到期，剩余1分钟"]);
     }
 
     #[test]
