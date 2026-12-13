@@ -785,7 +785,6 @@ async function enqueuePoolTrack(track) {
 async function deletePoolTrack(track) {
   const key = track?.trackRef?.key
   if (busy.value || !key?.provider || !key?.id) return
-  if (!window.confirm(`从播放池删除「${poolTitle(track)}」？之后不再随机播到它，磁盘缓存也会一起删除；再次点播会重新加入。`)) return
   setBusy(true)
   try {
     await requestJson(`/playback/song/delete?provider=${encodeURIComponent(key.provider)}&id=${encodeURIComponent(key.id)}`, {})
