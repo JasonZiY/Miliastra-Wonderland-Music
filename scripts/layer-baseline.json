@@ -1895,6 +1895,10 @@
           "count": 1
         },
         {
+          "path": "src/ui/own_lines.rs",
+          "count": 1
+        },
+        {
           "path": "src/ui/routines/custom_action.rs",
           "count": 1
         },
@@ -2124,7 +2128,7 @@
       "pub_items": 13
     },
     "src/composition/application/listener/chat_routing.rs": {
-      "lines": 1932,
+      "lines": 1942,
       "pub_items": 37
     },
     "src/composition/application/listener/display.rs": {
@@ -2884,8 +2888,8 @@
       "pub_items": 12
     },
     "src/ui/chat_output.rs": {
-      "lines": 1072,
-      "pub_items": 24
+      "lines": 1123,
+      "pub_items": 27
     },
     "src/ui/frame.rs": {
       "lines": 302,
@@ -2896,8 +2900,12 @@
       "pub_items": 8
     },
     "src/ui/mod.rs": {
-      "lines": 8,
-      "pub_items": 8
+      "lines": 9,
+      "pub_items": 9
+    },
+    "src/ui/own_lines.rs": {
+      "lines": 144,
+      "pub_items": 3
     },
     "src/ui/plan.rs": {
       "lines": 113,

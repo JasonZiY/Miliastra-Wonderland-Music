@@ -1,7 +1,9 @@
 use anyhow::{Result, anyhow};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::text::{MAX_CHAT_WIDTH, char_width, display_width, split_numbered_chat_message};
+use crate::ui::own_lines::OwnLines;
 use crate::ui::routines::{
     HallBatchStatus, HallBatchUi, SendHallBatch, UiResidencyOutcome, UiResidencyTarget,
 };
@@ -223,6 +225,17 @@ impl Drop for ReplyCapture {
     }
 }
 
+/// [`ChatOutput::speak_for_operator`] 的守卫。
+pub(crate) struct OperatorSpeech {
+    speaking: Arc<AtomicBool>,
+}
+
+impl Drop for OperatorSpeech {
+    fn drop(&mut self) {
+        self.speaking.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct ChatOutput {
     enabled: Arc<RwLock<bool>>,
@@ -233,6 +246,9 @@ pub struct ChatOutput {
     /// 否则它只知道「命令已执行完成」，无法判断点歌到底成没成
     /// （歌名不存在时业务会回「没找到」，但回执原来一模一样）。
     capture: Arc<RwLock<Option<Vec<String>>>>,
+    own_lines: Arc<Mutex<OwnLines>>,
+    /// 正在替操作者说话（面板「手动发送」），见 [`Self::speak_for_operator`]。
+    operator_speaking: Arc<AtomicBool>,
 }
 
 impl ChatOutput {
@@ -244,6 +260,39 @@ impl ChatOutput {
             enabled,
             hall_batch_ui,
             capture: Arc::new(RwLock::new(None)),
+            own_lines: Arc::default(),
+            operator_speaking: Arc::default(),
+        }
+    }
+
+    /// `sender` 在大厅说的这句话，是不是机器人自己刚发出去的。
+    pub(crate) fn is_own_line(&self, sender: &str, text: &str) -> bool {
+        self.own_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recognize(sender, text)
+    }
+
+    /// 守卫存活期间发出的话不算机器人自己说的：操作者在面板里手动发言，等于借它的账号
+    /// 开口，读回来要照常处理。
+    pub(crate) fn speak_for_operator(&self) -> OperatorSpeech {
+        self.operator_speaking.store(true, Ordering::SeqCst);
+        OperatorSpeech {
+            speaking: self.operator_speaking.clone(),
+        }
+    }
+
+    /// 必须在发送**之前**记下：一批消息还没发完，先发的那条可能已经被读回来了。
+    fn remember_own_lines(&self, messages: &[String]) {
+        if self.operator_speaking.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut own = self
+            .own_lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for message in messages {
+            own.remember(message);
         }
     }
 
@@ -294,6 +343,7 @@ impl ChatOutput {
             log::info!("游戏内回复发送已关闭，邀请就绪通知不发送，邀请流程继续");
             return Ok(());
         }
+        self.remember_own_lines(std::slice::from_ref(&message));
         let request = SendHallBatch::new([message.clone()], residency, 0)
             .after_invite_primary_stability(running);
         let outcome = self.send_batch_request(request);
@@ -473,6 +523,7 @@ impl ChatOutput {
                 redacted_chat_text(message)
             );
         }
+        self.remember_own_lines(messages);
         let outcome = match target {
             ChatSendTarget::PrimaryHall => self.send_batch_with_input(messages, delay_ms),
             ChatSendTarget::CurrentChat => {

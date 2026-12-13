@@ -1405,6 +1405,14 @@ impl AppServices {
             split,
         ) {
             crate::features::ai_chat::KeywordTrigger::Ask { sender, question } => {
+                // 回答里常自称触发词，读回来就像有人在叫它：认出是自己说的就不再回答。
+                if self.ui.chat_output.is_own_line(&sender, &question) {
+                    log::info!(
+                        "AI 聊天未触发：这是机器人自己刚说的话「{}」",
+                        compact_for_log(&question)
+                    );
+                    return Ok(false);
+                }
                 // 权限判定放在触发之后：先确认这句话确实是在叫机器人，
                 // 再判断叫的人有没有资格，避免把普通闲聊记成「越权」。
                 let role = self
@@ -1791,6 +1799,8 @@ impl AppServices {
         prefix: String,
     ) -> Result<()> {
         let message = format!("{}{}", prefix, text);
+        // 操作者借机器人的账号说话，读回来要照常当成有人发言。
+        let _speech = self.ui.chat_output.speak_for_operator();
         self.reply(&message)
     }
 }
