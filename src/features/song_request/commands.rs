@@ -99,7 +99,7 @@ const ENTRIES: &[SongEntry] = &[
             },
             group: CommandGroup::Song,
             authorities: BOTH,
-            summary: "AI 辅助点歌；大厅使用 QQ，好友可选全部音源",
+            summary: "AI 辅助点歌；同时搜 QQ、网易云和酷狗，好友及以上再加 B站",
             usage: &["@AI点歌晴天周杰伦"],
             hidden: false,
         },

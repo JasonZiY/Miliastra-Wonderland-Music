@@ -3791,7 +3791,7 @@ export default {
         {
           "path": "turtle_soup.enabled",
           "label": "启用海龟汤",
-          "hint": "海龟汤娱乐模块；启用前必须准备正式题库并配置独立 AI Provider",
+          "hint": "海龟汤娱乐模块；启用前必须准备正式题库，并在「AI 配置」页填好密钥（与点歌共用）",
           "kind": {
             "type": "bool"
           },

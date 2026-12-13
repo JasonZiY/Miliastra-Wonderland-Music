@@ -521,7 +521,7 @@ undercover:
   # 单条公屏 #内容 的最大显示宽度
   description_max_width: 70
 turtle_soup:
-  # 海龟汤娱乐模块默认关闭；启用前必须准备正式题库并配置独立 AI Provider
+  # 海龟汤娱乐模块默认关闭；启用前必须准备正式题库，并在「AI 配置」页填好密钥（与点歌共用）
   enabled: false
   # 正式题库由使用者维护，不随仓库提交；格式参考 turtle_soup.example.yaml
   question_bank_path: turtle_soup.yaml

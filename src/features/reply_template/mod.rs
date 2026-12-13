@@ -832,8 +832,19 @@ pub(crate) fn render(
 /// 因此不会被误删。
 ///
 /// 新增条目时务必逐字复制旧默认值（含标点与空格），否则匹配不上、等于没登记。
-const LEGACY_DEFAULTS: &[(&str, &[&str])] =
-    &[("song.queue.added", &["{前缀}({当前}/{上限}): {歌名}"])];
+const LEGACY_DEFAULTS: &[(&str, &[&str])] = &[
+    ("song.queue.added", &["{前缀}({当前}/{上限}): {歌名}"]),
+    (
+        "help.entertainment",
+        &[
+            "塔罗: #塔罗牌抽当天三张;#塔罗牌重抽提前换组;带问题自动AI\n塔罗: UTC+8每日更新;#塔罗牌AI解读当前三张;#塔罗牌帮助\n成语接龙: #接龙随机开局;同音模式用 #同音接龙随机开局;进行中直接发送成语/#提示/#解释\n斗地主: #斗地主/#加入/#抢/#不抢/#出3334/#过/#状态/#重试/#结束;好友私聊 #手牌\n跑得快: #跑得快/#加入/#出3334/#过/#状态/#重试/#结束;好友私聊 #手牌\n海龟汤: #海龟汤;进行中 #状态/#结束;提问直接以#开头,如#他认识死者吗\n海龟汤长答案: ##1第一段,##2第二段,最后发送##提交;取消用##取消\n谁是卧底: #卧底/#卧底双;公屏 #开局/#状态/#退出/#结束/#重试/#内容\n谁是卧底: 好友私聊 #加入/#退出/#弃权/#A/#投A;局外好友私聊 #谜底\n数字炸弹: #数字炸弹/#加入/#开始;公屏直接发送数字;进行中 #状态/#重来/#结束",
+        ],
+    ),
+    (
+        "number_bomb.only_creator",
+        &["只有发起人可以开始、重开或结束数字炸弹"],
+    ),
+];
 
 /// 该 key 在库里存的值是否只是某个历史默认值。
 fn is_legacy_default(key: &str, text: &str) -> bool {
@@ -1011,7 +1022,7 @@ pub(crate) const HELP_PLAYLIST: ReplyTemplate = ReplyTemplate {
 /// 大厅帮助（娱乐类）。
 pub(crate) const HELP_ENTERTAINMENT: ReplyTemplate = ReplyTemplate {
     key: "help.entertainment",
-    default: "塔罗: #塔罗牌抽当天三张;#塔罗牌重抽提前换组;带问题自动AI\n塔罗: UTC+8每日更新;#塔罗牌AI解读当前三张;#塔罗牌帮助\n成语接龙: #接龙随机开局;同音模式用 #同音接龙随机开局;进行中直接发送成语/#提示/#解释\n斗地主: #斗地主/#加入/#抢/#不抢/#出3334/#过/#状态/#重试/#结束;好友私聊 #手牌\n跑得快: #跑得快/#加入/#出3334/#过/#状态/#重试/#结束;好友私聊 #手牌\n海龟汤: #海龟汤;进行中 #状态/#结束;提问直接以#开头,如#他认识死者吗\n海龟汤长答案: ##1第一段,##2第二段,最后发送##提交;取消用##取消\n谁是卧底: #卧底/#卧底双;公屏 #开局/#状态/#退出/#结束/#重试/#内容\n谁是卧底: 好友私聊 #加入/#退出/#弃权/#A/#投A;局外好友私聊 #谜底\n数字炸弹: #数字炸弹/#加入/#开始;公屏直接发送数字;进行中 #状态/#重来/#结束",
+    default: "塔罗: #塔罗牌抽当天三张;#塔罗牌:问题 自动AI解读;#塔罗牌重抽提前换组\n塔罗: UTC+8每日更新;#塔罗牌AI解读当前三张;#塔罗牌帮助\n成语接龙: #接龙/#同音接龙 随机开局;进行中发 #成语 来接,另有 #提示/#解释\n斗地主: #斗地主/#加入/#抢/#不抢/#出3334/#过/#状态/#重试/#结束;好友私聊 #手牌\n跑得快: #跑得快/#加入/#出3334/#过/#状态/#重试/#结束;好友私聊 #手牌\n海龟汤: #海龟汤;进行中 #状态;好友私聊 #结束;提问以#开头,如#他认识死者吗\n海龟汤长答案: ##1第一段,##2第二段,最后发送##提交;取消用##取消\n谁是卧底: #卧底/#卧底双;公屏 #开局/#状态/#退出/#结束/#重试/#内容\n谁是卧底: 好友私聊 #加入/#退出/#弃权/#A/#投A;局外好友私聊 #谜底\n数字炸弹: #数字炸弹/#加入/#开始;轮到时发 #数字 如#50;进行中 #状态/#重来/#结束",
     summary: "大厅帮助（娱乐）",
     group: "管理",
 };
@@ -1538,6 +1549,41 @@ mod tests {
             "{前缀}({当前}/{上限}): {歌名}",
         );
         assert_eq!(stored_override(&stored, "song.queue.added"), None);
+    }
+
+    /// 登记的每条旧文案都必须真的生效，否则等于没登记、老库永远看不到新文案。
+    #[test]
+    fn every_legacy_default_falls_back_to_the_current_text() {
+        for (key, versions) in LEGACY_DEFAULTS {
+            let entry = command_reply_entry_for_key(key).expect("旧文案的 key 没有归属命令");
+            let current = spec_for_key(key).expect("旧文案的 key 不存在").default;
+            for text in *versions {
+                assert_ne!(*text, current, "{key} 登记的旧文案就是现行文案");
+                let stored = stored_under(entry.id, key, text);
+                assert_eq!(stored_override(&stored, key), None, "{key}");
+            }
+        }
+    }
+
+    /// 帮助是整批发出去的，超过一批的段数上限时末尾几行会被截掉。
+    ///
+    /// `@娱乐帮助` 曾有一行超宽被拆成两条，最后讲数字炸弹的那行因此发不出来。
+    #[test]
+    fn help_texts_are_sent_in_full() {
+        use crate::text::chat_layout::{
+            MAX_SEGMENTS_PER_BATCH, MAX_SEGMENTS_PER_REPLY, expand_chat_segments,
+        };
+        for spec in catalog().filter(|spec| spec.key.split('.').any(|part| part == "help")) {
+            let segments = crate::text::split_configured_lines(spec.default)
+                .iter()
+                .flat_map(|line| expand_chat_segments(line, MAX_SEGMENTS_PER_REPLY))
+                .count();
+            assert!(
+                segments <= MAX_SEGMENTS_PER_BATCH,
+                "{} 要发 {segments} 条，超过上限 {MAX_SEGMENTS_PER_BATCH}",
+                spec.key
+            );
+        }
     }
 
     /// 用户真改过的文本必须原样返回，不能被当成旧默认值吞掉。

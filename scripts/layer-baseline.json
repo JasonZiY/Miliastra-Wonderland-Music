@@ -2528,7 +2528,7 @@
       "pub_items": 27
     },
     "src/features/reply_template/mod.rs": {
-      "lines": 1693,
+      "lines": 1739,
       "pub_items": 46
     },
     "src/features/reply_template/moderation.rs": {

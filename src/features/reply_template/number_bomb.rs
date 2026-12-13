@@ -32,7 +32,7 @@ pub(crate) const NUMBER_BOMB: &[ReplyTemplate] = &[
     },
     ReplyTemplate {
         key: "number_bomb.only_creator",
-        default: "只有发起人可以开始、重开或结束数字炸弹",
+        default: "只有发起人可以开始或重开数字炸弹",
         summary: "非发起人的管理操作",
         group: "娱乐",
     },

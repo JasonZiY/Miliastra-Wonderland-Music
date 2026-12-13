@@ -117,6 +117,31 @@ fn every_registered_command_routes_to_exactly_one_module() {
     );
 }
 
+/// 面板上的**每一条**用法示例都必须真的发得出去。
+///
+/// 上一条只要求"至少有一种写法能发"，坏示例会被同一命令的好示例掩护过去：
+/// `#塔罗牌今天运势如何` 就这样一直留在面板上，而塔罗牌的问题前必须有空格或冒号。
+#[test]
+fn every_usage_example_is_recognized() {
+    let mut broken: Vec<&str> = Vec::new();
+    for spec in static_commands() {
+        for usage in spec.usage {
+            let text = usage.trim_start_matches(['@', '#']);
+            let recognized = spec.authorities.iter().any(|authority| {
+                let envelope = envelope_for(text, spec.prefix, *authority);
+                handlers_for(spec.prefix)
+                    .iter()
+                    .find(|entry| (entry.claims)(&envelope))
+                    .is_some_and(|entry| (entry.parse)(&envelope).is_some())
+            });
+            if !recognized {
+                broken.push(usage);
+            }
+        }
+    }
+    assert!(broken.is_empty(), "面板上有发不出去的用法示例：{broken:?}");
+}
+
 /// 反向守卫：路由表里的每个模块都必须能被**已登记命令**触发。
 ///
 /// 防的是"路由表加了模块、命令表忘了登记"——那种情况下命令能触发，

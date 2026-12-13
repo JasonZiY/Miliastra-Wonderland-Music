@@ -567,7 +567,7 @@ pub(crate) const ENTERTAINMENT_START: &[CommandSpec] = &[
         group: CommandGroup::Entertainment,
         authorities: HALL_ONLY,
         summary: "抽当天塔罗三张，带问题自动 AI 解读",
-        usage: &["#塔罗牌", "#塔罗牌今天运势如何", "#塔罗牌AI"],
+        usage: &["#塔罗牌", "#塔罗牌：今天运势如何", "#塔罗牌AI"],
         hidden: false,
     },
     CommandSpec {
@@ -673,7 +673,7 @@ pub(crate) const ENTERTAINMENT_START: &[CommandSpec] = &[
         match_rule: CommandMatch::Compact,
         group: CommandGroup::Entertainment,
         authorities: HALL_ONLY,
-        summary: "开局数字炸弹（大厅直接发数字猜）",
+        summary: "开局数字炸弹（轮到时发 #50 这样猜）",
         usage: &["#数字炸弹"],
         hidden: false,
     },
@@ -743,7 +743,7 @@ pub(crate) const PLAYLIST: &[CommandSpec] = &[
         match_rule: CommandMatch::Compact,
         group: CommandGroup::Song,
         authorities: FRIEND_ONLY,
-        summary: "随机播放歌单",
+        summary: "随机挑一首收藏，排到下一首播放",
         usage: &["@歌单随机"],
         hidden: false,
     },
@@ -877,7 +877,7 @@ pub(crate) const FRIEND_MISC: &[CommandSpec] = &[
         },
         group: CommandGroup::Administration,
         authorities: FRIEND_ONLY,
-        summary: "邀请好友进入大厅",
+        summary: "让 BOT 前往你所在的大厅",
         // 参数是序号或大厅密码（`docs/user-guide.md` 的 `@邀请1`/`@邀请654321`），
         // 换成数字示例——原先写 `@邀请昵称`，而解析器只接受数字，面板给出的示例
         // 根本发不出去（由 `router::alias_oracle_tests` 抓出）。

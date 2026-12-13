@@ -156,7 +156,7 @@ pub(super) fn turtle_soup_section() -> Vec<ConfigFieldSchema> {
             "enabled",
             "启用海龟汤",
             FieldKind::Bool,
-            "海龟汤娱乐模块；启用前必须准备正式题库并配置独立 AI Provider",
+            "海龟汤娱乐模块；启用前必须准备正式题库，并在「AI 配置」页填好密钥（与点歌共用）",
         ),
         ConfigFieldSchema::db_idle_reload(
             "question_bank_path",
